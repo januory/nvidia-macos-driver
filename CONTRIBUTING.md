@@ -11,6 +11,12 @@ gets a real review.
 
 One problem per issue. If you found the cause, say how you know: what you ran and what it printed.
 
+## Scope
+All AI agents operating in this fork.
+
+## Rule of thumb
+Stay inside the fork. Never talk to upstream.
+
 ## AI tools are welcome, unchecked output is not
 
 We use AI tools on this project and you can too. What matters is that a human maintainer can review, understand and

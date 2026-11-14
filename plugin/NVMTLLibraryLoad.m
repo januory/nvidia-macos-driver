@@ -1781,8 +1781,8 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
  * translator, so a warmed file is the file a live miss would have written. NVMTL_FCWARM_OFF=1 turns it off. */
 #define NVMTL_FCWARM_RECORD_MS 100      // chosen: a cached variant costs < 5 ms; the uber-shader variants cost 300-2000
 #define NVMTL_FCWARM_MAX_RECORDS 1024   // chosen: WindowServer held 67 such variants; bounds the file at ~1 MB
-#define NVMTL_FCWARM_JOIN_SEC 15        // chosen: ~5x the longest measured translation (3.2 s), well inside WindowServer's 40 s
-                                        // watchdog; only a set already being translated is waited for (see nvmtl_fcwarm_join)
+// A running set may take 3.2 s, and several successive joins must fit inside WindowServer's 40 s watchdog interval.
+#define NVMTL_FCWARM_JOIN_SEC 5
 static int nvmtl_fcwarm_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_FCWARM_OFF"); on = (e && *e && *e != '0') ? 0 : 1; }

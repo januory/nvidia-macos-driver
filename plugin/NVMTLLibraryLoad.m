@@ -24,6 +24,7 @@ extern char **environ;
 void nvlog(const char *fmt, ...);
 
 #import <CommonCrypto/CommonDigest.h>
+#import <Security/Security.h>
 // The out-of-process AIR decoder: nvmtl-air-dis (plugin/air_dis.c) beside this plugin, built on the same upstream LLVM as the
 // in-process reader (air-runtime/libLLVM.dylib). Earlier packages ran a copy of the Metal toolchain's air-opt from
 // /Library/GPUBundles/nvmtl; that program is not ours to redistribute and is no longer looked for.
@@ -73,7 +74,35 @@ int nvmtl_vk_lost(void);
 static char gXlateTag[NVMTL_SPVCACHE_TAG_MAX] = "untagged";
 // The translator build alone, without the mode suffixes (-u2, -p5, ...) gXlateTag adds: the stale-entry sweep keys on it.
 static char gXlateBuildTag[NVMTL_SPVCACHE_TAG_MAX] = "untagged";
+// The code signature's CDHash names the same bytes a content hash would: the CodeDirectory holds a per-page digest of
+// the whole image, and the CDHash is the digest of that directory. dyld already did this work to load the library, so
+// reading its result is a signature-blob parse instead of a second pass over 15 MB. NO when there is no signature to
+// read, which leaves the caller to hash the content itself.
+static BOOL nvmtl_translator_cdhash(const char *path, char *tag, size_t capacity) {
+    SecStaticCodeRef code = NULL;
+    NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+    if (!url || SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &code) != errSecSuccess || !code) return NO;
+    BOOL ok = NO;
+    CFDictionaryRef info = NULL;
+    if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess && info) {
+        NSData *digest = (__bridge NSData *)CFDictionaryGetValue(info, kSecCodeInfoUnique);
+        // A digest shorter than 16 bytes cannot keep two builds apart; anything longer than SHA-256 is not one of ours.
+        if ([digest isKindOfClass:[NSData class]] && digest.length >= 16 && digest.length <= CC_SHA256_DIGEST_LENGTH) {
+            char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+            const uint8_t *b = (const uint8_t *)digest.bytes;
+            for (NSUInteger i = 0; i < digest.length; ++i) snprintf(hex + 2*i, 3, "%02x", b[i]);
+            const int k = snprintf(tag, capacity, "cdhash-%s", hex);
+            ok = k > 0 && (size_t)k < capacity;
+        }
+    }
+    if (info) CFRelease(info);
+    CFRelease(code);
+    return ok;
+}
 static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capacity) {
+    // Hashing the 15 MB translator costs ~45 ms of SHA-256, paid once by every process that translates a shader.
+    // The signature carries the same identity for ~2 ms, so take it and leave the hash as the unsigned fallback.
+    if (nvmtl_translator_cdhash(path, tag, capacity)) return;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     CC_SHA256_CTX context; CC_SHA256_Init(&context);
     BOOL complete = fd >= 0; uint8_t buffer[65536];
@@ -1802,8 +1831,8 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
  * translator, so a warmed file is the file a live miss would have written. NVMTL_FCWARM_OFF=1 turns it off. */
 #define NVMTL_FCWARM_RECORD_MS 100      // chosen: a cached variant costs < 5 ms; the uber-shader variants cost 300-2000
 #define NVMTL_FCWARM_MAX_RECORDS 1024   // chosen: WindowServer held 67 such variants; bounds the file at ~1 MB
-#define NVMTL_FCWARM_JOIN_SEC 15        // chosen: ~5x the longest measured translation (3.2 s), well inside WindowServer's 40 s
-                                        // watchdog; only a set already being translated is waited for (see nvmtl_fcwarm_join)
+// A running set may take 3.2 s, and several successive joins must fit inside WindowServer's 40 s watchdog interval.
+#define NVMTL_FCWARM_JOIN_SEC 5
 static int nvmtl_fcwarm_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_FCWARM_OFF"); on = (e && *e && *e != '0') ? 0 : 1; }
@@ -2347,7 +2376,10 @@ static uint32_t nvmtl_gl_uniform_index(id function)
     if (!fn->_air.length) return UINT32_MAX;
     NSString *expected = [fn->_stage isEqualToString:@"vertex"] ? @"vs_uniform_buffer"
         : [fn->_stage isEqualToString:@"fragment"] ? @"fs_uniform_buffer" : nil;
-    if (!expected) return UINT32_MAX;
+    // RenderBox creates many short-lived functions while drawing icons. Only
+    // parse AIR argument and struct metadata if the GL name can be present.
+    if (!expected || [fn->_air rangeOfString:expected options:NSLiteralSearch].location == NSNotFound)
+        return UINT32_MAX;
     NSDictionary *names = nvmtl_air_names(fn);
     uint32_t found = UINT32_MAX;
     for (NSString *key in names[@"args"]) {
@@ -3035,7 +3067,8 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
 // actually reads the table; the metadata stays as a second form so a module that does carry it still matches.
 BOOL nvmtl_air_reads_function_table(NSString *air)
 {
-    if (!air.length) return NO;
+    // Every recognized intrinsic and metadata tag below contains this token.
+    if (!air.length || [air rangeOfString:@"function_table" options:NSLiteralSearch].location == NSNotFound) return NO;
     static NSArray<NSString *> *forms;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -3125,7 +3158,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    if (fn->_air.length && (dylibs.count || (nvmtl_air_text_flags(fn->_air) & NVMTL_AIRF_DYLD_TABLE))) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;

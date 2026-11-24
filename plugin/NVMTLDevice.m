@@ -2255,6 +2255,10 @@ uint32_t nvmtl_function_spv_fnv(id f);
 uint64_t nvmtl_function_air_key(id f);
 static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
 {
+#if NVMTL_RELEASE
+    // Don't hash the whole shader just to format a disabled pipeline trace.
+    if (!nvmtl_process_env_on()) return;
+#endif
     if (![f isKindOfClass:[NVMTLFunction class]]) return;
     NVMTLFunction *fn = f; static char kKey;
     if (objc_getAssociatedObject(fn, &kKey)) return;

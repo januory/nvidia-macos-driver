@@ -20,11 +20,15 @@ fn scalar_align(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> Resu
     }
 }
 
-fn holds_runtime_array(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> bool {
+/// Whether a block can be read past the extent its type declares. A runtime array says so of itself, and so does a
+/// fixed array: the translator gives a device pointer a block whose array is only the `dereferenceable` size it could
+/// prove (a byte-address buffer is `{ [1 x uint] }`), so an index the shader computes from data is not bounded by the
+/// type. Through a physical address such a read is an MMU fault, while Apple's GPUs just return garbage.
+fn holds_array(ty: u32, defs: &HashMap<u32, Instruction>, depth: usize) -> bool {
     let Some(t) = defs.get(&ty).filter(|_| depth < 32) else { return true };
     match t.class.opcode {
-        Op::TypeRuntimeArray => true,
-        Op::TypeArray | Op::TypeStruct => t.operands.iter().filter_map(id).any(|e| holds_runtime_array(e, defs, depth + 1)),
+        Op::TypeRuntimeArray | Op::TypeArray => true,
+        Op::TypeStruct => t.operands.iter().filter_map(id).any(|e| holds_array(e, defs, depth + 1)),
         _ => false,
     }
 }
@@ -44,13 +48,13 @@ fn data_dependent(v: u32, local: &HashMap<u32, &Instruction>, defs: &HashMap<u32
         _ => d.operands.iter().filter_map(id).any(|o| data_dependent(o, local, defs, value_types, seen, budget)),
     }
 }
-/// The buffers that stay descriptors: roots whose block holds a runtime array that an access chain indexes with a
+/// The buffers that stay descriptors: roots whose block holds an array that an access chain indexes with a
 /// data-dependent value, and whose pointers reach nothing but access chains, loads, stores and OpArrayLength (a call
 /// or a pointer used as a value would need the pointer in both forms, so such a root is lowered as before). Returns
 /// the kept roots and every pointer derived from them.
 fn kept_roots(m: &rspirv::dr::Module, defs: &HashMap<u32, Instruction>, sb_types: &HashMap<u32, u32>, roots: &[(u32, u32, u32)], value_types: &HashMap<u32, u32>) -> (HashSet<u32>, HashSet<u32>) {
     let local: HashMap<u32, &Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter_map(|i| Some((i.result_id?, i))).collect();
-    let mut owner: HashMap<u32, u32> = roots.iter().filter(|r| sb_types.get(&r.1).is_some_and(|&p| holds_runtime_array(p, defs, 0))).map(|r| (r.0, r.0)).collect();
+    let mut owner: HashMap<u32, u32> = roots.iter().filter(|r| sb_types.get(&r.1).is_some_and(|&p| holds_array(p, defs, 0))).map(|r| (r.0, r.0)).collect();
     let (mut needs, mut bad) = (HashSet::new(), HashSet::new());
     for i in m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()) {
         let Some(&root) = i.operands.first().and_then(id).and_then(|v| owner.get(&v)) else {
@@ -159,10 +163,11 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
         Some(tv) => match existing_table(&defs, &m, tv, &sets) { Some(t) => Some(t), None => return Ok(bytes.to_vec()) },
     };
     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| Some(r.0) != table_var).collect();
-    // A buffer whose block holds a runtime array is read wherever its data points (a light list, a froxel grid) and
-    // past its end whenever the data says so. Apple's GPUs return garbage for such a read; through a physical address
-    // it is an MMU fault that takes the device away. These buffers keep their descriptor, which the device
-    // bounds-checks with robustBufferAccess; fixed-size blocks still move to addresses.
+    // A buffer whose block holds an array is read wherever its data points (a light list, a froxel grid) and past its
+    // end whenever the data says so: the array is only as long as the translator could prove, not as long as the
+    // buffer. Apple's GPUs return garbage for such a read; through a physical address it is an MMU fault that takes
+    // the device away. These buffers keep their descriptor, which the device bounds-checks with robustBufferAccess;
+    // blocks with no array (plain structs of scalars) still move to addresses.
     let mut value_types = HashMap::new();
     for i in m.all_inst_iter() { if let (Some(n),Some(t)) = (i.result_id,i.result_type) { value_types.insert(n,t); } }
     let (kept, kept_derived) = kept_roots(&m, &defs, &sb_types, &roots, &value_types);
@@ -435,5 +440,48 @@ OpFunctionEnd
     }
     #[test] fn rejects_unknown_descriptor_abi() {
         assert!(lower(&source(&FIXTURE.replace("Binding 0","Binding 32"))).unwrap_err().contains("unsupported source buffer"));
+    }
+    /// A device buffer as the translator declares one: a block around a fixed array sized by what it could prove,
+    /// here one word. `%m` indexes it using a value read from the buffer, and `%zero` is an in-bounds constant.
+    const RAW_BUFFER: &str = r#"
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %arr ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 7
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%arr = OpTypeArray %uint %one
+%block = OpTypeStruct %arr
+%pb = OpTypePointer StorageBuffer %block
+%pu = OpTypePointer StorageBuffer %uint
+%buf = OpVariable %pb StorageBuffer
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%label = OpLabel
+%index_ptr = OpAccessChain %pu %buf %zero %zero
+%g = OpLoad %uint %index_ptr
+%m = OpIMul %uint %g %two
+%p = OpAccessChain %pu %buf %zero %INDEX
+%x = OpLoad %uint %p
+OpReturn
+OpFunctionEnd
+"#;
+    #[test] fn a_data_indexed_placeholder_array_keeps_its_descriptor() {
+        let input = source(&RAW_BUFFER.replace("%INDEX", "%m"));
+        assert_eq!(lower(&input).unwrap(), input, "reading past the declared array is an MMU fault through an address");
+    }
+    #[test] fn a_constant_index_into_a_placeholder_array_still_lowers() {
+        let input = source(&RAW_BUFFER.replace("%INDEX", "%zero"));
+        let out = lower(&input).unwrap();
+        assert_ne!(out, input, "a constant index cannot leave the buffer");
+        validate(&out);
     }
 }

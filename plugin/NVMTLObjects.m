@@ -511,7 +511,14 @@ static void nvmtl_res2_cb_done(NVMTLCommandBuffer *cb) {
 }
 static void nvmtl_ep_drain(void) {
     const uint64_t cur = atomic_load(&gRes2Epoch); uint64_t d = atomic_load(&gRes2Drained);
-    while (d + 1 < cur && atomic_load(&gRes2EpLive[(d + 1) % NVMTL_EPN]) == 0) d++;
+    // `d + 1 < cur` left the newest epoch forever undrained, and a pass that finds undrained textures
+    // bumps the epoch again - so drained stayed exactly one behind, and every texture used in the
+    // newest epoch was undrained at every pass. Measured with tools/repro_vram_stutter: no texture the
+    // renderer touched every frame could ever be paged back on ("hot 23, busy 0, undrained 65" in every
+    // pass). Draining the newest epoch is safe: a command buffer still in flight holds the epoch's live
+    // count up (nvmtl_ep_enter / nvmtl_res2_cb_done), and one that has not been submitted yet still
+    // holds its residency references, which both the victim scan and nvmtl_vk_image_migrate check.
+    while (d < cur && atomic_load(&gRes2EpLive[(d + 1) % NVMTL_EPN]) == 0) d++;
     atomic_store(&gRes2Drained, d);
 }
 static uint64_t nvmtl_ep_now(void) { return atomic_load(&gRes2Epoch); }
@@ -545,16 +552,31 @@ static void nvmtl_grave_put(const nvk_image *old) {
         nvlog("residency (res2): graveyard realloc FAILED - an old %llu MB backing is LEAKED, not freed in use", (unsigned long long)(old->alloc >> 20)); }
     os_unfair_lock_unlock(&gGraveLock);
 }
-static int gRes2On = -1; static uint64_t gRes2Cold, gRes2Hot, gRes2Margin;
+static int gRes2On = -1; static uint64_t gRes2Cold, gRes2Hot, gRes2Margin, gRes2Page;
 static int nvmtl_res2_on(void) {
     if (gRes2On < 0) {
         const char *e = getenv("NVMTL_NO_RES2"), *c = getenv("NVMTL_RES2_COLD"), *h = getenv("NVMTL_RES2_HOT"), *m = getenv("NVMTL_RES2_MARGIN_MB");
+        const char *pg = getenv("NVMTL_RES2_PAGE_MB");
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
-        gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : 256) << 20;
+        // Page-on work per pass, in MB (0 = no bound). A pass that moves every wanted texture holds
+        // the GPU queue for as long as all those copies take: in tools/repro_vram_stutter a turn that
+        // wanted 12 textures of 64 MB back cost one 188 ms frame. 128 MB bounds a pass to a couple of
+        // moves; a later frame's release kicks the next pass, so the pool comes back over several
+        // frames instead of one.
+        gRes2Page = (pg && *pg ? strtoull(pg, NULL, 10) : 128) << 20;
+        // 64, not 256. An allocation that hits the VRAM wall evicts `want + margin`, so a 256 MB margin
+        // makes a 64 MB allocation page 320 MB out to system memory on the allocating thread. Measured
+        // with tools/repro_vram_stutter on the RTX 3070 Ti Laptop (pool 4096 MB + fill 4096 MB of 64 MB
+        // textures): at 256 the run moved 1920 MB and one allocation took up to 313 ms; at 64 it moved
+        // 1024 MB, the allocation tail fell to 118 ms, and the turn back to the paged-out set fell from
+        // 57.9 ms to 13.3 ms worst frame. Below 64 the volume stops shrinking - the pager moves whole
+        // textures, and on this workload those are 64 MB each - so 64 is the knee, not a guess.
+        gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : 64) << 20;
         gRes2On = !(e && e[0] == '1');
-        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
-              gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
+        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB, page-on %llu MB per pass",
+              gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20),
+              (unsigned long long)(gRes2Page >> 20));
     }
     return gRes2On;
 }
@@ -642,7 +664,11 @@ static void nvmtl_res2_kick(int scan) {
     int z = 0; if (!atomic_compare_exchange_strong(&gRes2Pending, &z, 1)) return;
     static dispatch_once_t once; dispatch_once(&once, ^{ gRes2Q = dispatch_queue_create("nvmtl.residency", DISPATCH_QUEUE_SERIAL); });
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), last = atomic_load(&gRes2LastNs);
-    const int64_t wait = last && now - last < 16000000ull ? (int64_t)(16000000ull - (now - last)) : 0;
+    // A scan kick is a texture just released with its want flag set - the one moment the pager may move
+    // it. Deferring that pass by the 16 ms anti-storm interval lands it in the middle of the next frame,
+    // where every wanted texture is referenced again and nothing can move. Only the completion and
+    // graveyard kicks (scan == 0) keep the interval.
+    const int64_t wait = scan ? 0 : (last && now - last < 16000000ull ? (int64_t)(16000000ull - (now - last)) : 0);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), gRes2Q, ^{
         atomic_store(&gRes2Pending, 0);
         @autoreleasepool { nvmtl_res2_pass_guarded(1); }
@@ -761,10 +787,17 @@ static void nvmtl_res2_pass(void) {
     }
     [cold sortUsingComparator:^NSComparisonResult(id a, id b) { uint64_t x = *r2_last(a), y = *r2_last(b); return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame; }];
     [hot sortUsingComparator:^NSComparisonResult(id a, id b) { uint64_t x = *r2_last(a), y = *r2_last(b); return x > y ? NSOrderedAscending : x < y ? NSOrderedDescending : NSOrderedSame; }];
-    unsigned on = 0, off = 0, onB = 0, offB = 0, busy = 0, noroom = 0; uint64_t onM = 0, offM = 0;
+    unsigned on = 0, off = 0, onB = 0, offB = 0, busy = 0, noroom = 0, left = 0; uint64_t onM = 0, offM = 0;
     const uint64_t coldest = cold.count ? tick - *r2_last(cold[0]) : 0;
     NSUInteger ci = 0;
+    // A page-on move runs nvmtl_vk_image_migrate, which starts a command buffer and waits for its
+    // submission whenever no migration batch is open - one round trip per texture, on the queue the
+    // frames use. Open a batch for the page-on loop the way the pressure branch does, so the copies
+    // share submissions. Measured with tools/repro_vram_stutter: unbounded, the whole pool came back
+    // inside one batch and a bind that landed in it spun until the batch completed (174 ms).
+    if (!want && hot.count && nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
     for (id t in (want ? @[] : hot)) {
+        if (!want && gRes2Page && onM >= gRes2Page) { left++; continue; }
         if (__atomic_load_n(r2_refs(t), __ATOMIC_ACQUIRE)) { busy++; continue; }
         const uint64_t need = r2_alloc(t);
         if (!nvmtl_vk_vram_room(need)) {
@@ -781,6 +814,12 @@ static void nvmtl_res2_pass(void) {
         const uint64_t a = r2_alloc(t); const BOOL tb = !r2_tex(t);
         if (r2_move(t, 0) == 0) { on++; onB += tb; onM += a; __atomic_store_n(r2_want(t), 0, __ATOMIC_RELEASE); }
     }
+    if (!want && gRes2Batching) { nvmtl_res2_batch_end(); gRes2Batching = 0; }
+    // A pass that stopped at the page budget has work left. Without this it waits for the app to bind
+    // the remaining textures again, and each frame in between samples them from system memory; continue
+    // on the throttled wake instead, so the pool comes back over several passes and each pass stays
+    // inside the budget.
+    if (!want && left) { atomic_store(&gRes2Scan, 1); nvmtl_res2_kick(0); }
     if (want) {
         const uint64_t target = nvmtl_vk_vram_headroom() + gRes2Margin + want;
         if (nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
@@ -819,10 +858,10 @@ static void nvmtl_res2_pass(void) {
     if (on || off) {
         if (nvmtl_ep_room()) atomic_fetch_add(&gRes2Epoch, 1);
         uint64_t s[5], s3[6]; nvmtl_vk_res2_stats(s); nvmtl_vk_res3_stats(s3);
-        nvlog("residency (res2): paged ON %u (%llu MB, %u buffers), paged OFF %u (%llu MB, %u buffers, coldest idle %llu ticks); %u in use, %u waiting for room; "
+        nvlog("residency (res2): paged ON %u (%llu MB, %u buffers), paged OFF %u (%llu MB, %u buffers, coldest idle %llu ticks); %u in use, %u waiting for room, %u left by the page budget; "
               "graveyard %u (%llu MB, %llu MB VRAM) freed %llu; free VRAM %llu MB; ever: textures off %llu (%llu MB) on %llu (%llu MB), %llu copy failures; "
               "buffers off %llu (%llu MB) on %llu (%llu MB), %llu stable-address buffers made (%llu in system memory at birth)",
-              on, (unsigned long long)(onM >> 20), onB, off, (unsigned long long)(offM >> 20), offB, (unsigned long long)coldest, busy, noroom,
+              on, (unsigned long long)(onM >> 20), onB, off, (unsigned long long)(offM >> 20), offB, (unsigned long long)coldest, busy, noroom, left,
               atomic_load(&gGraveN), (unsigned long long)(gGraveBytes >> 20), (unsigned long long)(gGraveVram >> 20), (unsigned long long)gGraveFreed,
               (unsigned long long)(nvmtl_vk_vram_free_now() >> 20),
               (unsigned long long)s[0], (unsigned long long)s[2], (unsigned long long)s[1], (unsigned long long)s[3], (unsigned long long)s[4],

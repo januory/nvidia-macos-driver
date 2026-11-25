@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 # name -> why this runner cannot run it
 NEEDS_INPUT = {
+    "test_argument_buffer_translation.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_fcwarm.py": "needs a built libnvmtl_translate.dylib and a shader file (build step)",
     "test_gl_translation.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_resource_phi_fold.py": "needs a built libnvmtl_translate.dylib (build step)",

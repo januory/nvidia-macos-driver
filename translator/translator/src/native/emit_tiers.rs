@@ -792,15 +792,15 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    let requires_device_addresses = requires_device_address_model(&parsed);
     mark_all_device_buffers_raw(&mut parsed, false);
-    finalize_all_buffers_raw_emission(
-        Emitter::new(parsed).with_known_plan_rejections(
-            known_ordinary_plan_rejections,
-            known_ownership_plan_rejections,
-        ),
-        buffer_layouts,
-        &san_ll,
-    )
+    let mut emitter = Emitter::new(parsed)
+        .with_known_plan_rejections(known_ordinary_plan_rejections, known_ownership_plan_rejections);
+    // A raw argument buffer can still contain physical pointers to other buffers.
+    if requires_device_addresses {
+        emitter = emitter.with_bda_device_pointers();
+    }
+    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
 }
 
 pub fn emit_vulkan_spirv_all_buffers_raw_with_workgroup(san_ll: &str) -> Result<Vec<u8>, String> {

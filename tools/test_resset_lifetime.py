@@ -88,10 +88,10 @@ new_hdr = (root / 'plugin/NVMTLObjects.h').read_text()
 # the set as it stood just before the fix (the commit that made sealing a one-step take, 39d70bc, had the leak)
 # (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: copying goes through the autoreleased -allObjects array again)
 BEFORE = 'planted'
-COPY = 'NSMutableSet *m = [_s mutableCopy];'
+COPY = 'NSMutableSet *m = [_s mutableCopy], *mw = [_w mutableCopy];'
 if new_obj.count(COPY) != 1:
     sys.exit('the set copy line was not found - negative control is UNKNOWN, not clean')
-old_obj = subprocess.CompletedProcess([], 0, new_obj.replace(COPY, 'NSMutableSet *m = [NSMutableSet setWithArray:[_s allObjects]];'), '')
+old_obj = subprocess.CompletedProcess([], 0, new_obj.replace(COPY, 'NSMutableSet *m = [NSMutableSet setWithArray:[_s allObjects]], *mw = [_w mutableCopy];'), '')
 old_hdr = subprocess.CompletedProcess([], 0, new_hdr, '')
 
 with tempfile.TemporaryDirectory() as d:

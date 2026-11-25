@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
     arm("two unsigned builds do not share a tag", strcmp(other, hash) != 0);
 
     arm("the tag leaves room for every mode suffix",
-        nvmtl_spvcache_mode_tag(gXlateTag, sizeof gXlateTag, tag, 1, 1, 1, 1, 1) == 1);
+        nvmtl_spvcache_mode_tag(gXlateTag, sizeof gXlateTag, tag, 1, 1, 1, 1, 1, 0) == 1);
     char entry[512];
     snprintf(entry, sizeof entry, "abc123.vertex.%s.c3.spv", gXlateTag);
     arm("the stale sweep recognises this build's own entries", nvmtl_spvcache_same_build(entry, tag) == 1);

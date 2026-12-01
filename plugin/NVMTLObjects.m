@@ -325,6 +325,21 @@ static inline void nvmtl_resref(id o, int d) {
                  nvmtl_res2_note_use(t); }
     else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
 }
+// CPU transfers and view creation need the same backing lifetime as recorded commands.
+static NVMTLTexture *nvmtl_pin_texture_backing(NVMTLTexture *texture)
+{
+    NVMTLTexture *owner = texture->_parent ?: texture;
+    __atomic_add_fetch(&owner->_resRefs, 1, __ATOMIC_ACQ_REL);
+    nvmtl_res3_wait_move(&owner->_rstate);
+    return owner;
+}
+static void nvmtl_unpin_texture_backing(NVMTLTexture *__strong *owner)
+{
+    nvmtl_resref(*owner, -1);
+}
+#define NVMTL_PIN_TEXTURE_BACKING(texture) \
+    NVMTLTexture *pinnedBacking __attribute__((cleanup(nvmtl_unpin_texture_backing))) = nvmtl_pin_texture_backing(texture)
+
 // RESSET-GUARD-BEGIN
 // Field diagnostic for the -[NVMTLResSet addObject:] crash (objc_msgSend under -[__NSSetM member:], 31 batches): the set
 // hashes the argument, so a freed or junk argument faults there. Before the first hash of an object this set has not seen
@@ -514,12 +529,14 @@ static uint64_t nvmtl_purge_reclaim(uint64_t need) {
             if (__atomic_load_n(&t->_purge, __ATOMIC_ACQUIRE) != st || t->_i.sysmem) continue;
             if (!nvmtl_purge_eligible(t)) { inel++; continue; }
             int z = 0; if (!__atomic_compare_exchange_n(&t->_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+            if (__atomic_load_n(&t->_resRefs, __ATOMIC_ACQUIRE)) {
+                busy++; __atomic_store_n(&t->_rstate, 0, __ATOMIC_RELEASE); continue;
+            }
+            if (!nvmtl_purge_eligible(t)) {
+                inel++; __atomic_store_n(&t->_rstate, 0, __ATOMIC_RELEASE); continue;
+            }
             uint32_t want = st;
             if (!__atomic_compare_exchange_n(&t->_purge, &want, (uint32_t)MTLPurgeableStateEmpty, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&t->_rstate, 0, __ATOMIC_RELEASE); continue; }
-            if (__atomic_load_n(&t->_resRefs, __ATOMIC_ACQUIRE)) {
-                busy++; uint32_t e = MTLPurgeableStateEmpty;
-                __atomic_compare_exchange_n(&t->_purge, &e, st, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                 __atomic_store_n(&t->_rstate, 0, __ATOMIC_RELEASE); continue; }
             uint64_t was = t->_i.alloc;
             if (nvmtl_vk_image_reback(&t->_i, 1, t->_fmt == MTLPixelFormatA8Unorm) == 0) {
@@ -693,16 +710,29 @@ static uint64_t nvmtl_res2_evict(uint64_t want) {
     if (!moved) return 0;
     uint64_t after = nvmtl_vk_vram_free_now();
     static _Atomic uint64_t blindUntil;
-    if (after <= before && gGraveVram && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= atomic_load(&blindUntil)) {
-        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        while (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 < 16000000ull) {
-            usleep(1000); nvmtl_res2_reap(); after = nvmtl_vk_vram_free_now();
-            if (after > before) break;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (after <= before && atomic_load(&gGraveVram) && t0 >= atomic_load(&blindUntil)) {
+        // The soft gate needs enough free memory for the allocation and its headroom.
+        // For an RM allocation failure, any measured progress is enough to try again.
+        const uint64_t target = force ? 0 : want + nvmtl_vk_vram_headroom();
+        while (after <= before) {
+            const uint64_t pending = atomic_load(&gGraveVram);
+            if (!pending || pending < nvmtl_remaining_bytes(target, after)) break;
+
+            const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            if (now - t0 >= 16000000ull) {
+                atomic_store(&blindUntil, now + 250000000ull);
+                static _Atomic unsigned said;
+                const unsigned count = atomic_fetch_add(&said, 1) + 1;
+                if (count <= 4 || count % 256 == 0)
+                    nvlog("residency (res2): waited 16 ms for %llu MB of evicted VRAM to drain and it did not - this allocation spills (%u)",
+                          (unsigned long long)(pending >> 20), count);
+                break;
+            }
+            usleep(1000);
+            nvmtl_res2_reap();
+            after = nvmtl_vk_vram_free_now();
         }
-        if (after <= before) { atomic_store(&blindUntil, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 250000000ull);
-            static unsigned said; if (said++ < 4 || said % 256 == 0)
-                nvlog("residency (res2): waited 16 ms for %llu MB of evicted VRAM to drain and it did not - this allocation spills (%u)",
-                      (unsigned long long)(gGraveVram >> 20), said); }
     }
     const uint64_t freed = after > before ? after - before : 0;
     gRes2EvictCalls++; gRes2EvictBytes += freed;
@@ -754,7 +784,9 @@ static int nvmtl_res2_move(NVMTLTexture *t, int to_sys) {
     int z = 0; if (!__atomic_compare_exchange_n(&t->_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
     int r = 1, held = 0;
     @synchronized (t) {
-        if (!__atomic_load_n(&t->_resRefs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->_useEp, __ATOMIC_ACQUIRE) <= atomic_load(&gRes2Drained)) {
+        // Read the pin count first. A view created while pinned must be visible after the last pin is released.
+        if (!__atomic_load_n(&t->_resRefs, __ATOMIC_ACQUIRE) && nvmtl_res2_movable(t)
+            && __atomic_load_n(&t->_useEp, __ATOMIC_ACQUIRE) <= atomic_load(&gRes2Drained)) {
             nvk_image old; memset(&old, 0, sizeof old);
             r = nvmtl_vk_image_migrate(&t->_i, to_sys, t->_fmt == MTLPixelFormatA8Unorm, &old);
             if (r == 0) {
@@ -1988,9 +2020,10 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (s == MTLPurgeableStateNonVolatile) {
         int one = 1;
         if (__atomic_compare_exchange_n(&_rstate, &one, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            int r = __atomic_load_n(&_resRefs, __ATOMIC_ACQUIRE) ? 1 : nvmtl_vk_image_reback(&_i, 0, _fmt == MTLPixelFormatA8Unorm);
+            int r = __atomic_load_n(&_resRefs, __ATOMIC_ACQUIRE) || !nvmtl_purge_eligible(self)
+                ? 1 : nvmtl_vk_image_reback(&_i, 0, _fmt == MTLPixelFormatA8Unorm);
             nvlog("residency (res1): a purged %ux%u texture was made NonVolatile -> %s", _i.w, _i.h,
-                  r == 0 ? "paged back onto the card" : r == 1 ? "stays in system memory (the wall or a command buffer said no)" : "rebuild FAILED - stays in system memory");
+                  r == 0 ? "paged back onto the card" : r == 1 ? "stays in system memory (in use or no room in VRAM)" : "rebuild FAILED - stays in system memory");
             __atomic_store_n(&_rstate, 0, __ATOMIC_RELEASE);
         }
     }
@@ -2079,6 +2112,7 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"getBytes"]) [self nvmtlY422Get:region into:bytes bytesPerRow:row]; return; }
+    NVMTL_PIN_TEXTURE_BACKING(self);
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     [self nvmtlSurfaceIn];
     nvmtl_census("getBytes", (uint32_t)region.size.width, (uint32_t)region.size.height, _surf != NULL);
@@ -2094,6 +2128,7 @@ int nvmtl_y422_blit_refused(id tex, const char *what) {
         uint8_t *src = (uint8_t *)[(id<MTLBuffer>)_backBuf contents];
         if (!src || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("getBytes: texture buffer is not CPU-visible or the region is outside it"); return; }
         memcpy(bytes, src + _backOff + region.origin.x * _i.bpp, region.size.width * _i.bpp); return; }
+    NVMTL_PIN_TEXTURE_BACKING(self);
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
@@ -2137,6 +2172,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
+    NVMTL_PIN_TEXTURE_BACKING(self);
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     if (region.size.depth > 1 || region.origin.z) { [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row * region.size.height]; return; }
     { int was = nvtrace_scope([self nvi]->w, [self nvi]->h);
@@ -2162,6 +2198,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         const NSUInteger at = _backOff + region.origin.x * _i.bpp, len = region.size.width * _i.bpp; memcpy(dst + at, bytes, len);
         if (bb.storageMode == MTLStorageModeManaged) [bb didModifyRange:NSMakeRange(at, len)];
         return; }
+    NVMTL_PIN_TEXTURE_BACKING(self);
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
@@ -2187,6 +2224,7 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     return nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
 }
 - (id<MTLTexture>)nvmtlViewWithFormat:(MTLPixelFormat)f levels:(NSRange)levels {
+    NVMTL_PIN_TEXTURE_BACKING(self);
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;
     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
     NVMTLTexture *v = [NVMTLTexture new];
@@ -2233,6 +2271,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
                                          levels:(NSRange)levels slices:(NSRange)slices {
+    NVMTL_PIN_TEXTURE_BACKING(self);
     NSUInteger availableSlices = self.textureType == MTLTextureTypeCube ? 6 : self.textureType == MTLTextureTypeCubeArray ? self.arrayLength * 6 : self.arrayLength;
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location ||
         !slices.length || slices.location >= availableSlices || slices.length > availableSlices - slices.location) return nil;
@@ -2268,6 +2307,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     v->_stex = [v nvi]->storage && !a8 && nvmtl_vk_format_is_storage(vkf);
     return v;
 }
+#undef NVMTL_PIN_TEXTURE_BACKING
 // macOS 26: the same view as newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:, described by an
 // MTLTextureViewDescriptor. The descriptor is read by key because the plugin is built for macOS 15, where the class does
 // not exist. A field left at zero means "as the texture is": no pixel format keeps the texture's, an empty level or slice

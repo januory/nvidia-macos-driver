@@ -8,6 +8,7 @@
 #include <mach/vm_map.h>
 #import <QuartzCore/QuartzCore.h>
 #include "nvmtl_format_twin.h"
+#include "nvmtl_residency_policy.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -572,7 +573,8 @@ static uint64_t nvmtl_ep_now(void) { return atomic_load(&gRes2Epoch); }
 static BOOL nvmtl_ep_room(void) { return atomic_load(&gRes2Epoch) + 2 - atomic_load(&gRes2Drained) < NVMTL_EPN; }
 typedef struct { nvk_image img; uint64_t ep; } nvmtl_grave;
 static os_unfair_lock gGraveLock = OS_UNFAIR_LOCK_INIT;
-static nvmtl_grave *gGrave; static unsigned gGraveCap; static uint64_t gGraveBytes, gGraveVram, gGraveFreed;
+static nvmtl_grave *gGrave; static unsigned gGraveCap; static uint64_t gGraveBytes, gGraveFreed;
+static _Atomic uint64_t gGraveVram;
 static void nvmtl_res2_reap(void) {
     nvmtl_ep_drain();
     const uint64_t d = atomic_load(&gRes2Drained);
@@ -606,11 +608,9 @@ static int nvmtl_res2_on(void) {
         const char *pg = getenv("NVMTL_RES2_PAGE_MB");
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
-        // Page-on work per pass, in MB (0 = no bound). A pass that moves every wanted texture holds
-        // the GPU queue for as long as all those copies take: in tools/repro_vram_stutter a turn that
-        // wanted 12 textures of 64 MB back cost one 188 ms frame. 128 MB bounds a pass to a couple of
-        // moves; a later frame's release kicks the next pass, so the pool comes back over several
-        // frames instead of one.
+        // Copy limit per pager pass, in MiB (0 = unbounded). The whole resource has to move together.
+        // A resource too large for one pass stays in its current heap. An allocation that cannot
+        // be satisfied within this limit can spill without paging out part of its deficit first.
         gRes2Page = (pg && *pg ? strtoull(pg, NULL, 10) : 128) << 20;
         // 64, not 256. An allocation that hits the VRAM wall evicts `want + margin`, so a 256 MB margin
         // makes a 64 MB allocation page 320 MB out to system memory on the allocating thread. Measured
@@ -621,7 +621,7 @@ static int nvmtl_res2_on(void) {
         // textures, and on this workload those are 64 MB each - so 64 is the knee, not a guess.
         gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : 64) << 20;
         gRes2On = !(e && e[0] == '1');
-        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB, page-on %llu MB per pass",
+        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB, at most %llu MB copied per pass",
               gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20),
               (unsigned long long)(gRes2Page >> 20));
     }
@@ -644,8 +644,10 @@ static void nvmtl_res2_pressure(uint64_t want) {
     nvmtl_res2_kick(1);
 }
 static void nvmtl_res2_note_use(NVMTLTexture *t) {
-    __atomic_store_n(&t->_lastUse, atomic_load(&gRes2Tick), __ATOMIC_RELAXED);
-    if (!__atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE)) {
+    const uint64_t tick = atomic_load(&gRes2Tick);
+    const uint64_t last = __atomic_exchange_n(&t->_lastUse, tick, __ATOMIC_RELAXED);
+    const int registered = __atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE);
+    if (!registered) {
         int z = 0;
         if (__atomic_compare_exchange_n(&t->_lruReg, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res2_movable(t)) {
             os_unfair_lock_lock(&gRes2RegLock);
@@ -656,38 +658,39 @@ static void nvmtl_res2_note_use(NVMTLTexture *t) {
             if (!nvmtl_res2_evict_hook) nvmtl_res2_evict_hook = nvmtl_res2_evict;
         }
     }
-    if (t->_i.sysmem && !__atomic_load_n(&t->_rstate, __ATOMIC_ACQUIRE) && !__atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)
-        && __atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res2_movable(t))
+    // A single clear or upload of a new target should not displace textures in regular use.
+    if (registered && t->_i.sysmem && !__atomic_load_n(&t->_rstate, __ATOMIC_ACQUIRE)
+        && !__atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res2_movable(t)
+        && nvmtl_paging_reused(tick, last, gRes2Hot) && nvmtl_paging_fits(gRes2Page, 0, t->_i.alloc))
         __atomic_store_n(&t->_wantOn, 1, __ATOMIC_RELEASE);
 }
 static dispatch_queue_t gRes2Q; static _Atomic int gRes2Pending, gRes2Scan; static _Atomic uint64_t gRes2LastNs;
-static void nvmtl_res2_pass(void);
+static uint64_t nvmtl_res2_pass(void);
 static os_unfair_lock gRes2PassLock = OS_UNFAIR_LOCK_INIT;
 static __thread int gRes2InPass;
 static uint64_t gRes2EvictCalls, gRes2EvictBytes;
-static _Atomic int gRes2Force;
-static void nvmtl_res2_pass_guarded(int from_worker) {
-    if (gRes2InPass) return;
-    if (!os_unfair_lock_trylock(&gRes2PassLock)) {
-        if (from_worker) { nvmtl_res2_kick(1); return; }
-        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); int got = 0;
-        while (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 < 30000000ull) { usleep(200); if (os_unfair_lock_trylock(&gRes2PassLock)) { got = 1; break; } }
-        if (!got) { static unsigned said; if (said++ < 4) nvlog("residency (res2): allocating thread waited 30 ms for the pager and gave up - this allocation spills"); return; }
-    }
+static int gRes2Force;
+static uint64_t nvmtl_res2_pass_locked(void) {
     gRes2InPass = 1;
-    nvmtl_res2_pass();
+    const uint64_t moved = nvmtl_res2_pass();
     gRes2InPass = 0;
     os_unfair_lock_unlock(&gRes2PassLock);
+    return moved;
 }
 static uint64_t nvmtl_res2_evict(uint64_t want) {
     const int force = (int)(want >> 63); want &= ~(1ull << 63);
-    if (gRes2On != 1 || !want || gRes2InPass) return 0;
-    if (force) atomic_store(&gRes2Force, 1);
+    if (gRes2On != 1 || !want || gRes2InPass || !nvmtl_paging_fits(gRes2Page, 0, want)) return 0;
+    // A background pass can be waiting on earlier GPU work. Let this allocation spill if the
+    // pager is occupied, so the allocating thread can keep publishing work and completions.
+    if (!os_unfair_lock_trylock(&gRes2PassLock)) return 0;
     const uint64_t before = nvmtl_vk_vram_free_now();
+    gRes2Force = force;
     uint64_t w = atomic_load(&gRes2Want);
-    do { if (want <= w) break; } while (!atomic_compare_exchange_weak(&gRes2Want, &w, want));
+    while (want > w && !atomic_compare_exchange_weak(&gRes2Want, &w, want)) {}
     atomic_store(&gRes2Scan, 1);
-    @autoreleasepool { nvmtl_res2_pass_guarded(0); }
+    uint64_t moved;
+    @autoreleasepool { moved = nvmtl_res2_pass_locked(); }
+    if (!moved) return 0;
     uint64_t after = nvmtl_vk_vram_free_now();
     static _Atomic uint64_t blindUntil;
     if (after <= before && gGraveVram && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= atomic_load(&blindUntil)) {
@@ -718,8 +721,13 @@ static void nvmtl_res2_kick(int scan) {
     const int64_t wait = scan ? 0 : (last && now - last < 16000000ull ? (int64_t)(16000000ull - (now - last)) : 0);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), gRes2Q, ^{
         atomic_store(&gRes2Pending, 0);
-        @autoreleasepool { nvmtl_res2_pass_guarded(1); }
+        if (os_unfair_lock_trylock(&gRes2PassLock)) {
+            @autoreleasepool { (void)nvmtl_res2_pass_locked(); }
+            atomic_store(&gRes2LastNs, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+            return;
+        }
         atomic_store(&gRes2LastNs, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+        nvmtl_res2_kick(0);
     });
 }
 extern int nvmtl_vk_mig_batch_begin(void); extern int nvmtl_vk_mig_batch_end(void);
@@ -787,7 +795,8 @@ static void nvmtl_res3_note_use(NVMTLBuffer *b) {
         }
     }
     if (b->_b.sysmem && !__atomic_load_n(&b->_rstate, __ATOMIC_ACQUIRE) && !__atomic_load_n(&b->_wantOn, __ATOMIC_ACQUIRE)
-        && __atomic_load_n(&b->_lruReg, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res3_movable(b))
+        && __atomic_load_n(&b->_lruReg, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res3_movable(b)
+        && nvmtl_paging_fits(gRes2Page, 0, b->_b.alloc))
         __atomic_store_n(&b->_wantOn, 1, __ATOMIC_RELEASE);
 }
 static int nvmtl_res3_move(NVMTLBuffer *b, int to_sys) {
@@ -810,16 +819,18 @@ static inline int r2_sys(id o) { if (r2_tex(o)) { NVMTLTexture *t = o; return t-
 static inline uint64_t r2_alloc(id o) { if (r2_tex(o)) { NVMTLTexture *t = o; return t->_i.alloc; } NVMTLBuffer *b = o; return b->_b.alloc; }
 static inline BOOL r2_movable(id o) { return r2_tex(o) ? (((NVMTLTexture *)o)->_i.img && nvmtl_res2_movable(o)) : nvmtl_res3_movable(o); }
 static inline int r2_move(id o, int to_sys) { return r2_tex(o) ? nvmtl_res2_move(o, to_sys) : nvmtl_res3_move(o, to_sys); }
-static void nvmtl_res2_pass(void) {
+static uint64_t nvmtl_res2_pass(void) {
+    const int force = gRes2Force;
+    gRes2Force = 0;
     nvmtl_res2_reap();
-    if (!atomic_exchange(&gRes2Scan, 0)) return;
+    if (!atomic_exchange(&gRes2Scan, 0)) return 0;
     NSArray *all = nil;
     os_unfair_lock_lock(&gRes2RegLock); all = gRes2Reg.count ? gRes2Reg.allObjects : nil; os_unfair_lock_unlock(&gRes2RegLock);
     const uint64_t want = atomic_exchange(&gRes2Want, 0);
-    if (!all.count) return;
+    if (!all.count || !nvmtl_paging_fits(gRes2Page, 0, want)) return 0;
     if (!gNVMTLTexClass) gNVMTLTexClass = [NVMTLTexture class];
     if (!nvmtl_ep_room()) { nvlog("residency (res2): PAUSED - a command buffer from %llu epochs ago has not completed; nothing moves until it does",
-                                  (unsigned long long)(atomic_load(&gRes2Epoch) - atomic_load(&gRes2Drained))); return; }
+                                  (unsigned long long)(atomic_load(&gRes2Epoch) - atomic_load(&gRes2Drained))); return 0; }
     const uint64_t tick = atomic_load(&gRes2Tick);
     NSMutableArray *cold = [NSMutableArray new], *hot = [NSMutableArray new];
     const uint64_t drained = atomic_load(&gRes2Drained); unsigned undrained = 0;
@@ -830,7 +841,11 @@ static void nvmtl_res2_pass(void) {
         const uint64_t lu = __atomic_load_n(r2_last(o), __ATOMIC_RELAXED);
         if (!r2_sys(o)) {
             if (lu + (want ? 0 : gRes2Cold) <= tick && (ps == 0 || ps == MTLPurgeableStateNonVolatile) && !__atomic_load_n(r2_refs(o), __ATOMIC_ACQUIRE)) [cold addObject:o];
-        } else if (__atomic_load_n(r2_want(o), __ATOMIC_ACQUIRE) || lu + gRes2Hot >= tick) [hot addObject:o];
+        } else if (!want && lu + gRes2Hot >= tick &&
+                   __atomic_load_n(r2_want(o), __ATOMIC_ACQUIRE) &&
+                   nvmtl_paging_fits(gRes2Page, 0, r2_alloc(o))) {
+            [hot addObject:o];
+        }
     }
     [cold sortUsingComparator:^NSComparisonResult(id a, id b) { uint64_t x = *r2_last(a), y = *r2_last(b); return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame; }];
     [hot sortUsingComparator:^NSComparisonResult(id a, id b) { uint64_t x = *r2_last(a), y = *r2_last(b); return x > y ? NSOrderedAscending : x < y ? NSOrderedDescending : NSOrderedSame; }];
@@ -842,24 +857,42 @@ static void nvmtl_res2_pass(void) {
     // frames use. Open a batch for the page-on loop the way the pressure branch does, so the copies
     // share submissions. Measured with tools/repro_vram_stutter: unbounded, the whole pool came back
     // inside one batch and a bind that landed in it spun until the batch completed (174 ms).
-    if (!want && hot.count && nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
-    for (id t in (want ? @[] : hot)) {
-        if (!want && gRes2Page && onM >= gRes2Page) { left++; continue; }
-        if (__atomic_load_n(r2_refs(t), __ATOMIC_ACQUIRE)) { busy++; continue; }
+    static uint64_t refusedSize[2], retryAt[2];  // images and buffers can fail independently
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    const uint64_t freeForHot = hot.count ? nvmtl_vk_vram_free_now() : 0;
+    const uint64_t headForHot = hot.count ? nvmtl_vk_vram_headroom() : 0;
+    const uint64_t pendingVRAM = atomic_load(&gGraveVram);
+    for (id t in hot) {
         const uint64_t need = r2_alloc(t);
+        if (!nvmtl_paging_fits(gRes2Page, onM + offM, need)) { left++; continue; }
+        if (__atomic_load_n(r2_refs(t), __ATOMIC_ACQUIRE)) { busy++; continue; }
+        const BOOL tb = !r2_tex(t);
+        if (now < retryAt[tb] && need >= refusedSize[tb]) { noroom++; continue; }
         if (!nvmtl_vk_vram_room(need)) {
-            uint64_t pending = 0;
-            while (ci < cold.count && pending < need + gRes2Margin) {
+            const uint64_t available = nvmtl_remaining_bytes(freeForHot + pendingVRAM, onM);
+            const uint64_t deficit = nvmtl_remaining_bytes(headForHot + need, available);
+            while (deficit && ci < cold.count && offM < deficit + gRes2Margin) {
                 id v = cold[ci++];
                 if (*r2_last(v) + gRes2Cold > *r2_last(t)) continue;
-                const uint64_t a = r2_alloc(v); const BOOL vb = !r2_tex(v);
-                if (r2_move(v, 1) == 0) { off++; offB += vb; offM += a; pending += a; }
+                const uint64_t a = r2_alloc(v);
+                if (!nvmtl_paging_fits(gRes2Page, onM + offM, a)) continue;
+                if (!gRes2Batching && nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
+                if (r2_move(v, 1) == 0) { off++; offB += !r2_tex(v); offM += a; }
             }
             noroom++;
             continue;
         }
-        const uint64_t a = r2_alloc(t); const BOOL tb = !r2_tex(t);
-        if (r2_move(t, 0) == 0) { on++; onB += tb; onM += a; __atomic_store_n(r2_want(t), 0, __ATOMIC_RELEASE); }
+        if (!gRes2Batching && nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
+        const int result = r2_move(t, 0);
+        if (result == 0) {
+            on++; onB += tb; onM += need;
+            __atomic_store_n(r2_want(t), 0, __ATOMIC_RELEASE);
+        } else if (result == NVMTL_MIGRATE_VRAM_OOM) {
+            // The budget is an estimate. Give RM time to recover before trying the same size again.
+            refusedSize[tb] = need;
+            retryAt[tb] = now + 100000000ull;
+            noroom++;
+        }
     }
     if (!want && gRes2Batching) { nvmtl_res2_batch_end(); gRes2Batching = 0; }
     // A pass that stopped at the page budget has work left. Without this it waits for the app to bind
@@ -868,19 +901,18 @@ static void nvmtl_res2_pass(void) {
     // inside the budget.
     if (!want && left) { atomic_store(&gRes2Scan, 1); nvmtl_res2_kick(0); }
     if (want) {
+        const uint64_t free = nvmtl_vk_vram_free_now();
         const uint64_t target = nvmtl_vk_vram_headroom() + gRes2Margin + want;
-        if (nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
         { static unsigned said; if (said++ < 16 || said % 1024 == 0)
             nvlog("residency (res2): pressure pass wants %llu MB - registry %lu, victims left %lu of %lu, "
                   "stranded %lu, undrained %u, in use %u, free %llu MB + graveyard %llu MB vs target %llu MB",
                   (unsigned long long)(want >> 20), (unsigned long)all.count,
                   (unsigned long)(cold.count > ci ? cold.count - ci : 0), (unsigned long)cold.count,
                   (unsigned long)hot.count, undrained, busy,
-                  (unsigned long long)(nvmtl_vk_vram_free_now() >> 20),
+                  (unsigned long long)(free >> 20),
                   (unsigned long long)(gGraveVram >> 20), (unsigned long long)(target >> 20)); }
-        const int force = atomic_exchange(&gRes2Force, 0);
-        const uint64_t f0 = nvmtl_vk_vram_free_now() + gGraveVram;
-        uint64_t cap = force ? want + gRes2Margin : (target > f0 ? target - f0 : 0);
+        const uint64_t f0 = free + gGraveVram;
+        uint64_t cap = force ? want + gRes2Margin : nvmtl_remaining_bytes(target, f0);
         // BOUNDED on the estimated path. nvmtl_vk_vram_free_now() used to answer with the whole card
         // when the budget is unmeasured, so f0 always exceeded target, cap came out 0 and this loop
         // NEVER RAN - res2 eviction was silently inert on every card without VK_EXT_memory_budget.
@@ -895,10 +927,16 @@ static void nvmtl_res2_pass(void) {
                     nvlog("residency (res2): budget is ESTIMATED, so this pass is bounded to %llu MB instead of the %llu MB a full headroom restore would ask for",
                           (unsigned long long)(bounded >> 20), (unsigned long long)((target > f0 ? target - f0 : 0) >> 20)); }
         }
-        uint64_t movedM = 0;
-        while (ci < cold.count && movedM < cap && (force || nvmtl_vk_vram_free_now() + gGraveVram < target)) {
-            id v = cold[ci++]; const uint64_t a = r2_alloc(v); const BOOL vb = !r2_tex(v);
-            if (r2_move(v, 1) == 0) { off++; offB += vb; offM += a; movedM += a; }
+        // Reclaim at least the allocation's deficit. The margin is useful when it fits in this pass.
+        const uint64_t deficit = force ? want : nvmtl_remaining_bytes(target - gRes2Margin, f0);
+        if (nvmtl_paging_fits(gRes2Page, 0, deficit)) {
+            while (ci < cold.count && offM < cap) {
+                id v = cold[ci++];
+                const uint64_t a = r2_alloc(v);
+                if (!nvmtl_paging_fits(gRes2Page, offM, a)) continue;
+                if (!gRes2Batching && nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
+                if (r2_move(v, 1) == 0) { off++; offB += !r2_tex(v); offM += a; }
+            }
         }
         if (gRes2Batching) { nvmtl_res2_batch_end(); gRes2Batching = 0; }
     }
@@ -917,6 +955,7 @@ static void nvmtl_res2_pass(void) {
     }
     if (noroom) { atomic_store(&gRes2Scan, 1); if (off) nvmtl_res2_kick(1); }
     if (undrained) { if (!(on || off) && nvmtl_ep_room()) atomic_fetch_add(&gRes2Epoch, 1); atomic_store(&gRes2Scan, 1); }
+    return offM;
 }
 
 static void nvmtl_purge_track(id r, MTLPurgeableState s) {
@@ -3801,7 +3840,7 @@ static void nvmtl_counter_recording_failed(NVMTLCommandBuffer *cb)
     [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Counter recording failed"}]];
 }
-static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier)
+static void nvmtl_sample_counter_at(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier, BOOL deferred)
 {
     static int said_foreign, said_range, said_fail;
     if (![sb isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
@@ -3815,11 +3854,81 @@ static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id
     }
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     [cb->_resources addObject:b];
-    if (nvmtl_vk_cmd_ts_write(&cb->_c, b->_pool, (uint32_t)i, barrier)) {
+    if (nvmtl_vk_cmd_ts_write(&cb->_c, b->_pool, (uint32_t)i, barrier, deferred)) {
         nvmtl_counter_recording_failed(cb);
         if (said_fail++ < 4) nvlog("%s sampleCountersInBuffer: index %lu - recording failed", object_getClassName(who), (unsigned long)i);
     }
 }
+
+static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier)
+{
+    nvmtl_sample_counter_at(cb, sb, i, who, barrier, NO);
+}
+
+enum { NVMTL_PASS_COUNTER_ATTACHMENTS = 4 };
+@interface NVMTLPassCounterEnds : NSObject {
+    @public id buffers[NVMTL_PASS_COUNTER_ATTACHMENTS * 2];
+    NSUInteger indices[NVMTL_PASS_COUNTER_ATTACHMENTS * 2];
+    unsigned count;
+}
+@end
+@implementation NVMTLPassCounterEnds
+@end
+
+static NVMTLPassCounterEnds *nvmtl_save_pass_counter_end(NVMTLPassCounterEnds *ends, id buffer, NSUInteger index)
+{
+    if (index == MTLCounterDontSample) return ends;
+    if (!ends) ends = [NVMTLPassCounterEnds new];
+    ends->buffers[ends->count] = buffer;
+    ends->indices[ends->count++] = index;
+    return ends;
+}
+static void nvmtl_finish_pass_counters(NVMTLCommandBuffer *cb, NVMTLPassCounterEnds *ends, id encoder)
+{
+    if (!ends) return;
+    for (unsigned i = 0; i < ends->count; i++)
+        nvmtl_sample_counter_at(cb, ends->buffers[i], ends->indices[i], encoder, YES, YES);
+}
+
+// Compute and blit attachments have the same two sample indices. Copy the indices into the encoder
+// at creation so descriptor reuse by the application cannot change the pending end samples.
+static NVMTLPassCounterEnds *nvmtl_begin_pass_counters(NVMTLCommandBuffer *cb, id attachments, id encoder)
+{
+    if (!attachments) return nil;
+    NVMTLPassCounterEnds *ends = nil;
+    for (NSUInteger i = 0; i < NVMTL_PASS_COUNTER_ATTACHMENTS; i++) {
+        MTLComputePassSampleBufferAttachmentDescriptor *attachment = [attachments objectAtIndexedSubscript:i];
+        id buffer = attachment.sampleBuffer;
+        if (!buffer) continue;
+        if (attachment.startOfEncoderSampleIndex != MTLCounterDontSample)
+            nvmtl_sample_counter_at(cb, buffer, attachment.startOfEncoderSampleIndex, encoder, NO, YES);
+        ends = nvmtl_save_pass_counter_end(ends, buffer, attachment.endOfEncoderSampleIndex);
+    }
+    return ends;
+}
+
+// On the immediate renderer, vertex and fragment work can overlap across draws. Use the enclosing
+// Vulkan pass boundaries for these samples, including attachment clears and resolves.
+static NVMTLPassCounterEnds *nvmtl_begin_render_counters(NVMTLCommandBuffer *cb, MTLRenderPassDescriptor *desc, id encoder)
+{
+    NVMTLPassCounterEnds *ends = nil;
+    for (NSUInteger i = 0; i < NVMTL_PASS_COUNTER_ATTACHMENTS; i++) {
+        MTLRenderPassSampleBufferAttachmentDescriptor *attachment = desc.sampleBufferAttachments[i];
+        id buffer = attachment.sampleBuffer;
+        if (!buffer) continue;
+        if (attachment.startOfVertexSampleIndex != MTLCounterDontSample)
+            nvmtl_sample_counter_at(cb, buffer, attachment.startOfVertexSampleIndex, encoder, NO, YES);
+        if (attachment.startOfFragmentSampleIndex != MTLCounterDontSample)
+            nvmtl_sample_counter_at(cb, buffer, attachment.startOfFragmentSampleIndex, encoder, NO, YES);
+        ends = nvmtl_save_pass_counter_end(ends, buffer, attachment.endOfVertexSampleIndex);
+        ends = nvmtl_save_pass_counter_end(ends, buffer, attachment.endOfFragmentSampleIndex);
+    }
+    return ends;
+}
+
+@interface NVMTLRenderCommandEncoder () { @public NVMTLPassCounterEnds *_counterEnds; } @end
+@interface NVMTLComputeCommandEncoder () { @public NVMTLPassCounterEnds *_counterEnds; } @end
+@interface NVMTLBlitCommandEncoder () { @public NVMTLPassCounterEnds *_counterEnds; } @end
 
 unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_resolve_miss;
 @interface NVMTLRenderCommandEncoder () { unsigned _groupDepth, _dumpDepth; NSString *_dumpName; BOOL _dumpPso; }
@@ -4845,21 +4954,48 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (!ind) { nvlog("drawIndexedPatches:indirectBuffer: nil"); return; }
     [self nvmtlPatches:n start:0 count:0 pib:pib pibOff:pibOff cpib:cpib cpibOff:cpibOff indexed:YES instances:0 base:0 indirect:ind indOff:indOff];
 }
+typedef struct {
+    uint32_t query, offset;
+} nvmtl_visibility_record;
+
+// Unique, increasing offsets are independent writes. Combine adjacent results
+// before asking NVK to launch its query-copy shader.
+static int nvmtl_visibility_resolve_ordered(nvk_cmdbuf *c, nvk_buffer *dst,
+                                            const nvmtl_visibility_record *records, size_t count)
+{
+    for (size_t i = 1; i < count; ++i)
+        if (records[i].offset <= records[i - 1].offset) return 1;
+
+    for (size_t i = 0; i < count;) {
+        const nvmtl_visibility_record first = records[i];
+        const BOOL empty = first.query == UINT32_MAX;
+        size_t end = i + 1;
+        while (end < count && records[end].offset == records[end - 1].offset + 8 &&
+               (empty ? records[end].query == UINT32_MAX :
+                        records[end].query != UINT32_MAX && records[end].query == records[end - 1].query + 1))
+            ++end;
+        uint32_t run = (uint32_t)(end - i);
+        int rc = empty ? nvmtl_vk_cmd_fill_buffer(c, dst, first.offset, (size_t)run * 8, 0) :
+                         nvmtl_vk_cmd_copy_occlusion(c, first.query, run, dst, first.offset);
+        if (rc) return -1;
+        i = end;
+    }
+    nvmtl_vk_cmd_barrier(c); // Publish the results before subsequent encoders can read the buffer.
+    return 0;
+}
+
 - (void)nvmtlVisibilityError:(NSString *)message {
     nvlog("%s", message.UTF8String);
     [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey: message}]];
 }
 - (void)nvmtlCloseVisibility {
-    if (_visActive) {
-        nvmtl_vk_cmd_end_occlusion(&_cb->_c, _visSlot);
-        if (!_visRecords) _visRecords = [NSMutableArray new];
-        [_visRecords addObject:@[@(_visSlot), @(_visOffset)]];
-        _visActive = NO;
-    } else if (_visPending) {
-        if (!_visRecords) _visRecords = [NSMutableArray new];
-        [_visRecords addObject:@[@(UINT32_MAX), @(_visOffset)]];
-    }
+    if (!_visActive && !_visPending) return;
+    if (_visActive) nvmtl_vk_cmd_end_occlusion(&_cb->_c, _visSlot);
+    nvmtl_visibility_record record = { _visActive ? _visSlot : UINT32_MAX, (uint32_t)_visOffset };
+    if (!_visRecords) _visRecords = [NSMutableData new];
+    [_visRecords appendBytes:&record length:sizeof(record)];
+    _visActive = NO;
     _visPending = NO;
 }
 - (void)nvmtlBeginVisibility {
@@ -4882,26 +5018,33 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     _visOffset = offset; _visPending = YES;
     [self nvmtlBeginVisibility];
 }
-- (void)endEncoding {
-    _cb->_nEnd++;
-    _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
-    if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
-    [self nvmtlCloseVisibility];
-    if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
-    nvmtl_hz_encoder_end(&_cb->_c);
+- (void)nvmtlResolveVisibility {
+    NSData *data = _visRecords;
+    _visRecords = nil;
+    size_t count = data.length / sizeof(nvmtl_visibility_record);
+    if (!count) return;
+    const nvmtl_visibility_record *records = data.bytes;
+    int rc = nvmtl_visibility_resolve_ordered(&_cb->_c, &_visBuf->_b, records, count);
+    if (rc <= 0) {
+        if (rc) [self nvmtlVisibilityError:@"visibility: result copy failed"];
+        return;
+    }
+
+    // A render pass can be restarted internally. Keep accumulating any
+    // fragments of one logical query that share an output offset.
     NSMutableDictionary *groups = [NSMutableDictionary new];
     BOOL needScratch = NO;
-    for (NSArray *record in _visRecords) {
-        NSNumber *offset = record[1];
+    for (size_t i = 0; i < count; ++i) {
+        NSNumber *offset = @(records[i].offset);
         NSMutableArray *queries = groups[offset];
         if (!queries) { queries = [NSMutableArray new]; groups[offset] = queries; }
-        [queries addObject:record[0]];
+        [queries addObject:@(records[i].query)];
         if (queries.count > 1) needScratch = YES;
     }
     NVMTLBuffer *scratch = nil;
     if (needScratch) {
         scratch = [NVMTLBuffer new];
-        if (nvmtl_vk_buffer_create(_visRecords.count * 8, 0, &scratch->_b)) {
+        if (nvmtl_vk_buffer_create(count * 8, 0, &scratch->_b)) {
             [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: accumulation scratch allocation failed"]]; scratch = nil;
         } else {
             if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
@@ -4917,18 +5060,29 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         for (NSNumber *value in queries) {
             uint32_t query = value.unsignedIntValue;
             size_t out = queries.count > 1 ? cursor++ * 8 : offset;
-            if (query == UINT32_MAX) {
-                if (nvmtl_vk_cmd_write_word(&_cb->_c, dst, out, 0) ||
-                    nvmtl_vk_cmd_write_word(&_cb->_c, dst, out + 4, 0))
-                    [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: empty result write failed at offset %zu", out]];
-            } else if (nvmtl_vk_cmd_copy_occlusion(&_cb->_c, query, 1, dst, out))
-                [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: result copy failed at offset %zu", out]];
+            int rc = query == UINT32_MAX ? nvmtl_vk_cmd_fill_buffer(&_cb->_c, dst, out, 8, 0) :
+                                           nvmtl_vk_cmd_copy_occlusion(&_cb->_c, query, 1, dst, out);
+            if (rc) [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: result write failed at offset %zu", out]];
         }
         if (queries.count > 1 && nvmtl_vk_cmd_sum_occlusion(&_cb->_c, &scratch->_b, first,
                                                           (uint32_t)queries.count, &_visBuf->_b, offset))
             [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: accumulation failed at offset %zu", offset]];
     }
-    _visRecords = nil;
+    nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)endEncoding {
+    _cb->_nEnd++;
+    _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
+    [self nvmtlEndRenderPass];
+    nvmtl_finish_pass_counters(_cb, _counterEnds, self);
+    _counterEnds = nil;
+}
+- (void)nvmtlEndRenderPass {
+    if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
+    [self nvmtlCloseVisibility];
+    if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
+    nvmtl_hz_encoder_end(&_cb->_c);
+    [self nvmtlResolveVisibility];
     if (_begun) return;
     if (_refused) return;
     switch (nvmtl_vk_pass_kind(&_pass)) {
@@ -7364,6 +7518,8 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     } else if (_e78Loose || _g79Bar) { if (nvmtl_hz_mode() != 1) { nvmtl_hz_shadow(1); nvmtl_vk_barrier_site(NVMTL_BARS_ENCODER_END); nvmtl_vk_cmd_barrier(&_cb->_c); nvmtl_hz_shadow(0); } _e78Loose = NO; _g79Bar = NO; nvmtl_enc78_count(E78C_ENDFULL, 1); }
     nvmtl_g79_census();
     nvmtl_hz_encoder_end(&_cb->_c);
+    nvmtl_finish_pass_counters(_cb, _counterEnds, self);
+    _counterEnds = nil;
     [_cb->_stTwins removeAllObjects];   // the next encoder copies each twin in again
     _cb->_nEnd++; nvmtl_enc78_census();
     // The command buffer holds every resource until the GPU is done; the encoder's own binding tables are dead after
@@ -7545,11 +7701,20 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {}
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
     if (nvmtl_y422_blit_refused(src, "blit copyFromTexture") || nvmtl_y422_blit_refused(dst, "blit copyFromTexture")) return;
-    NVMTLTexture *s = (NVMTLTexture *)src;
-    if (!s) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
-    [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(s.width, s.height, s.textureType == MTLTextureType3D ? s.depth : 1) toTexture:dst
-         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
+    if (!s || !d) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
+    // Metal's whole-texture copy covers every mip level of every array slice; copy the same subresources.
+    const NSUInteger levels = MIN(s.mipmapLevelCount, d.mipmapLevelCount);
+    const NSUInteger slices = MIN(nvmtl_texture_slice_count(s), nvmtl_texture_slice_count(d));
+    for (NSUInteger l = 0; l < levels; l++) {
+        const NSUInteger w = MAX((NSUInteger)1, s.width >> l);
+        const NSUInteger h = MAX((NSUInteger)1, s.height >> l);
+        const NSUInteger dp = s.textureType == MTLTextureType3D ? MAX((NSUInteger)1, s.depth >> l) : 1;
+        for (NSUInteger k = 0; k < slices; k++) {
+            [self copyFromTexture:s sourceSlice:k sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(w, h, dp) toTexture:d destinationSlice:k destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+    }
 }
 // copyFromBuffer:toTexture: into a 4:2:2 texture: a compute pass decodes the packed rows into a scratch RGBA8 buffer, which the
 // ordinary copy then moves into the texture. Whole-width rows of level 0 only (a pair's chroma reaches its neighbours).
@@ -7722,7 +7887,12 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 // The encoder lets go of its command buffer when encoding ends, as Metal's own encoders do. An app's autorelease pool
 // can keep an ended encoder alive for a long time (a benchmark loop that never drains), and a strong reference here kept
 // every such command buffer, and every buffer it used, alive with it: VRAM filled until allocations were refused.
-- (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }
+- (void)endEncoding {
+    if (!_cb) return;
+    nvmtl_finish_pass_counters(_cb, _counterEnds, self);
+    _counterEnds = nil;
+    _cb->_nEnd++; _cb = nil;
+}
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
@@ -7785,6 +7955,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
     e->_cb = self; e->_target = (NVMTLTexture *)d.colorAttachments[0].texture;
+    e->_counterEnds = nvmtl_begin_render_counters(self, d, e);
     if (!_resources) _resources = [NVMTLResSet new];
     if (e->_target) [_resources addObject:e->_target];
     if (d.depthAttachment.texture) [_resources addObject:d.depthAttachment.texture];
@@ -7991,8 +8162,15 @@ static void nvmtl_late_present(void) {
     NVMTLComputeCommandEncoder *e = (NVMTLComputeCommandEncoder *)[self computeCommandEncoder];
     e->_e78Concurrent = t == MTLDispatchTypeConcurrent; return e; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
-    return [self computeCommandEncoderWithDispatchType:d ? d.dispatchType : MTLDispatchTypeSerial]; }
-- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
+    NVMTLComputeCommandEncoder *e = (NVMTLComputeCommandEncoder *)[self computeCommandEncoderWithDispatchType:d.dispatchType];
+    e->_counterEnds = nvmtl_begin_pass_counters(self, d.sampleBufferAttachments, e);
+    return e;
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+    NVMTLBlitCommandEncoder *e = (NVMTLBlitCommandEncoder *)[self blitCommandEncoder];
+    e->_counterEnds = nvmtl_begin_pass_counters(self, d.sampleBufferAttachments, e);
+    return e;
+}
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     if (!nvmtl_vk_sparse_textures_ok()) return nil;   // sparse mapping is the only thing this encoder does
     NVMTLResourceStateCommandEncoder *e = [NVMTLResourceStateCommandEncoder new]; e->_cb = self; _nEnc++; return e;

@@ -245,7 +245,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   NVMTLBuffer *_visBuf;
   uint32_t _visSlot; NSUInteger _visOffset;
   BOOL _visActive, _visPending;
-  NSMutableArray *_visRecords;
+  NSMutableData *_visRecords;
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
 } @end
 @interface NVMTLRenderCommandEncoder ()

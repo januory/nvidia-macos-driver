@@ -2913,10 +2913,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)descriptor { return nil; }
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)isQuadDataSharingSupported { return YES; }
+// Stage boundaries use the pass descriptor's sample buffer attachments. Boundary writes also work
+// directly on the encoders.
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)p {
-    return p == MTLCounterSamplingPointAtDrawBoundary || p == MTLCounterSamplingPointAtDispatchBoundary || p == MTLCounterSamplingPointAtBlitBoundary;
+    if (!nvmtl_vk_timestamp_frequency()) return NO;
+    return p == MTLCounterSamplingPointAtDrawBoundary || p == MTLCounterSamplingPointAtDispatchBoundary ||
+           p == MTLCounterSamplingPointAtBlitBoundary || p == MTLCounterSamplingPointAtStageBoundary;
 }
-- (NSArray *)counterSets { return @[nvmtl_timestamp_counter_set()]; }
+- (NSArray *)counterSets { return nvmtl_vk_timestamp_frequency() ? @[nvmtl_timestamp_counter_set()] : @[]; }
 - (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)err {
   // Counter sample buffers arrive with macOS 10.15. An app built with a newer SDK can still find this method on an older
   // system and call it with the nil descriptor that system gives it; it gets nil there.

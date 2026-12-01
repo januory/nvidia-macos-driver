@@ -3712,7 +3712,7 @@ static void nvmtl_counter_recording_failed(NVMTLCommandBuffer *cb)
     [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"Counter recording failed"}]];
 }
-static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier)
+static void nvmtl_sample_counter_at(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier, BOOL deferred)
 {
     static int said_foreign, said_range, said_fail;
     if (![sb isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
@@ -3726,11 +3726,81 @@ static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id
     }
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     [cb->_resources addObject:b];
-    if (nvmtl_vk_cmd_ts_write(&cb->_c, b->_pool, (uint32_t)i, barrier)) {
+    if (nvmtl_vk_cmd_ts_write(&cb->_c, b->_pool, (uint32_t)i, barrier, deferred)) {
         nvmtl_counter_recording_failed(cb);
         if (said_fail++ < 4) nvlog("%s sampleCountersInBuffer: index %lu - recording failed", object_getClassName(who), (unsigned long)i);
     }
 }
+
+static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier)
+{
+    nvmtl_sample_counter_at(cb, sb, i, who, barrier, NO);
+}
+
+enum { NVMTL_PASS_COUNTER_ATTACHMENTS = 4 };
+@interface NVMTLPassCounterEnds : NSObject {
+    @public id buffers[NVMTL_PASS_COUNTER_ATTACHMENTS * 2];
+    NSUInteger indices[NVMTL_PASS_COUNTER_ATTACHMENTS * 2];
+    unsigned count;
+}
+@end
+@implementation NVMTLPassCounterEnds
+@end
+
+static NVMTLPassCounterEnds *nvmtl_save_pass_counter_end(NVMTLPassCounterEnds *ends, id buffer, NSUInteger index)
+{
+    if (index == MTLCounterDontSample) return ends;
+    if (!ends) ends = [NVMTLPassCounterEnds new];
+    ends->buffers[ends->count] = buffer;
+    ends->indices[ends->count++] = index;
+    return ends;
+}
+static void nvmtl_finish_pass_counters(NVMTLCommandBuffer *cb, NVMTLPassCounterEnds *ends, id encoder)
+{
+    if (!ends) return;
+    for (unsigned i = 0; i < ends->count; i++)
+        nvmtl_sample_counter_at(cb, ends->buffers[i], ends->indices[i], encoder, YES, YES);
+}
+
+// Compute and blit attachments have the same two sample indices. Copy the indices into the encoder
+// at creation so descriptor reuse by the application cannot change the pending end samples.
+static NVMTLPassCounterEnds *nvmtl_begin_pass_counters(NVMTLCommandBuffer *cb, id attachments, id encoder)
+{
+    if (!attachments) return nil;
+    NVMTLPassCounterEnds *ends = nil;
+    for (NSUInteger i = 0; i < NVMTL_PASS_COUNTER_ATTACHMENTS; i++) {
+        MTLComputePassSampleBufferAttachmentDescriptor *attachment = [attachments objectAtIndexedSubscript:i];
+        id buffer = attachment.sampleBuffer;
+        if (!buffer) continue;
+        if (attachment.startOfEncoderSampleIndex != MTLCounterDontSample)
+            nvmtl_sample_counter_at(cb, buffer, attachment.startOfEncoderSampleIndex, encoder, NO, YES);
+        ends = nvmtl_save_pass_counter_end(ends, buffer, attachment.endOfEncoderSampleIndex);
+    }
+    return ends;
+}
+
+// On the immediate renderer, vertex and fragment work can overlap across draws. Use the enclosing
+// Vulkan pass boundaries for these samples, including attachment clears and resolves.
+static NVMTLPassCounterEnds *nvmtl_begin_render_counters(NVMTLCommandBuffer *cb, MTLRenderPassDescriptor *desc, id encoder)
+{
+    NVMTLPassCounterEnds *ends = nil;
+    for (NSUInteger i = 0; i < NVMTL_PASS_COUNTER_ATTACHMENTS; i++) {
+        MTLRenderPassSampleBufferAttachmentDescriptor *attachment = desc.sampleBufferAttachments[i];
+        id buffer = attachment.sampleBuffer;
+        if (!buffer) continue;
+        if (attachment.startOfVertexSampleIndex != MTLCounterDontSample)
+            nvmtl_sample_counter_at(cb, buffer, attachment.startOfVertexSampleIndex, encoder, NO, YES);
+        if (attachment.startOfFragmentSampleIndex != MTLCounterDontSample)
+            nvmtl_sample_counter_at(cb, buffer, attachment.startOfFragmentSampleIndex, encoder, NO, YES);
+        ends = nvmtl_save_pass_counter_end(ends, buffer, attachment.endOfVertexSampleIndex);
+        ends = nvmtl_save_pass_counter_end(ends, buffer, attachment.endOfFragmentSampleIndex);
+    }
+    return ends;
+}
+
+@interface NVMTLRenderCommandEncoder () { @public NVMTLPassCounterEnds *_counterEnds; } @end
+@interface NVMTLComputeCommandEncoder () { @public NVMTLPassCounterEnds *_counterEnds; } @end
+@interface NVMTLBlitCommandEncoder () { @public NVMTLPassCounterEnds *_counterEnds; } @end
 
 unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_resolve_miss;
 @interface NVMTLRenderCommandEncoder () { unsigned _groupDepth, _dumpDepth; NSString *_dumpName; BOOL _dumpPso; }
@@ -4693,21 +4763,48 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (!ind) { nvlog("drawIndexedPatches:indirectBuffer: nil"); return; }
     [self nvmtlPatches:n start:0 count:0 pib:pib pibOff:pibOff cpib:cpib cpibOff:cpibOff indexed:YES instances:0 base:0 indirect:ind indOff:indOff];
 }
+typedef struct {
+    uint32_t query, offset;
+} nvmtl_visibility_record;
+
+// Unique, increasing offsets are independent writes. Combine adjacent results
+// before asking NVK to launch its query-copy shader.
+static int nvmtl_visibility_resolve_ordered(nvk_cmdbuf *c, nvk_buffer *dst,
+                                            const nvmtl_visibility_record *records, size_t count)
+{
+    for (size_t i = 1; i < count; ++i)
+        if (records[i].offset <= records[i - 1].offset) return 1;
+
+    for (size_t i = 0; i < count;) {
+        const nvmtl_visibility_record first = records[i];
+        const BOOL empty = first.query == UINT32_MAX;
+        size_t end = i + 1;
+        while (end < count && records[end].offset == records[end - 1].offset + 8 &&
+               (empty ? records[end].query == UINT32_MAX :
+                        records[end].query != UINT32_MAX && records[end].query == records[end - 1].query + 1))
+            ++end;
+        uint32_t run = (uint32_t)(end - i);
+        int rc = empty ? nvmtl_vk_cmd_fill_buffer(c, dst, first.offset, (size_t)run * 8, 0) :
+                         nvmtl_vk_cmd_copy_occlusion(c, first.query, run, dst, first.offset);
+        if (rc) return -1;
+        i = end;
+    }
+    nvmtl_vk_cmd_barrier(c); // Publish the results before subsequent encoders can read the buffer.
+    return 0;
+}
+
 - (void)nvmtlVisibilityError:(NSString *)message {
     nvlog("%s", message.UTF8String);
     [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey: message}]];
 }
 - (void)nvmtlCloseVisibility {
-    if (_visActive) {
-        nvmtl_vk_cmd_end_occlusion(&_cb->_c, _visSlot);
-        if (!_visRecords) _visRecords = [NSMutableArray new];
-        [_visRecords addObject:@[@(_visSlot), @(_visOffset)]];
-        _visActive = NO;
-    } else if (_visPending) {
-        if (!_visRecords) _visRecords = [NSMutableArray new];
-        [_visRecords addObject:@[@(UINT32_MAX), @(_visOffset)]];
-    }
+    if (!_visActive && !_visPending) return;
+    if (_visActive) nvmtl_vk_cmd_end_occlusion(&_cb->_c, _visSlot);
+    nvmtl_visibility_record record = { _visActive ? _visSlot : UINT32_MAX, (uint32_t)_visOffset };
+    if (!_visRecords) _visRecords = [NSMutableData new];
+    [_visRecords appendBytes:&record length:sizeof(record)];
+    _visActive = NO;
     _visPending = NO;
 }
 - (void)nvmtlBeginVisibility {
@@ -4730,26 +4827,33 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     _visOffset = offset; _visPending = YES;
     [self nvmtlBeginVisibility];
 }
-- (void)endEncoding {
-    _cb->_nEnd++;
-    _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
-    if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
-    [self nvmtlCloseVisibility];
-    if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
-    nvmtl_hz_encoder_end(&_cb->_c);
+- (void)nvmtlResolveVisibility {
+    NSData *data = _visRecords;
+    _visRecords = nil;
+    size_t count = data.length / sizeof(nvmtl_visibility_record);
+    if (!count) return;
+    const nvmtl_visibility_record *records = data.bytes;
+    int rc = nvmtl_visibility_resolve_ordered(&_cb->_c, &_visBuf->_b, records, count);
+    if (rc <= 0) {
+        if (rc) [self nvmtlVisibilityError:@"visibility: result copy failed"];
+        return;
+    }
+
+    // A render pass can be restarted internally. Keep accumulating any
+    // fragments of one logical query that share an output offset.
     NSMutableDictionary *groups = [NSMutableDictionary new];
     BOOL needScratch = NO;
-    for (NSArray *record in _visRecords) {
-        NSNumber *offset = record[1];
+    for (size_t i = 0; i < count; ++i) {
+        NSNumber *offset = @(records[i].offset);
         NSMutableArray *queries = groups[offset];
         if (!queries) { queries = [NSMutableArray new]; groups[offset] = queries; }
-        [queries addObject:record[0]];
+        [queries addObject:@(records[i].query)];
         if (queries.count > 1) needScratch = YES;
     }
     NVMTLBuffer *scratch = nil;
     if (needScratch) {
         scratch = [NVMTLBuffer new];
-        if (nvmtl_vk_buffer_create(_visRecords.count * 8, 0, &scratch->_b)) {
+        if (nvmtl_vk_buffer_create(count * 8, 0, &scratch->_b)) {
             [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: accumulation scratch allocation failed"]]; scratch = nil;
         } else {
             if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
@@ -4765,18 +4869,29 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         for (NSNumber *value in queries) {
             uint32_t query = value.unsignedIntValue;
             size_t out = queries.count > 1 ? cursor++ * 8 : offset;
-            if (query == UINT32_MAX) {
-                if (nvmtl_vk_cmd_write_word(&_cb->_c, dst, out, 0) ||
-                    nvmtl_vk_cmd_write_word(&_cb->_c, dst, out + 4, 0))
-                    [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: empty result write failed at offset %zu", out]];
-            } else if (nvmtl_vk_cmd_copy_occlusion(&_cb->_c, query, 1, dst, out))
-                [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: result copy failed at offset %zu", out]];
+            int rc = query == UINT32_MAX ? nvmtl_vk_cmd_fill_buffer(&_cb->_c, dst, out, 8, 0) :
+                                           nvmtl_vk_cmd_copy_occlusion(&_cb->_c, query, 1, dst, out);
+            if (rc) [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: result write failed at offset %zu", out]];
         }
         if (queries.count > 1 && nvmtl_vk_cmd_sum_occlusion(&_cb->_c, &scratch->_b, first,
                                                           (uint32_t)queries.count, &_visBuf->_b, offset))
             [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: accumulation failed at offset %zu", offset]];
     }
-    _visRecords = nil;
+    nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)endEncoding {
+    _cb->_nEnd++;
+    _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
+    [self nvmtlEndRenderPass];
+    nvmtl_finish_pass_counters(_cb, _counterEnds, self);
+    _counterEnds = nil;
+}
+- (void)nvmtlEndRenderPass {
+    if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
+    [self nvmtlCloseVisibility];
+    if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
+    nvmtl_hz_encoder_end(&_cb->_c);
+    [self nvmtlResolveVisibility];
     if (_begun) return;
     if (_refused) return;
     switch (nvmtl_vk_pass_kind(&_pass)) {
@@ -7173,6 +7288,8 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     } else if (_e78Loose || _g79Bar) { if (nvmtl_hz_mode() != 1) { nvmtl_hz_shadow(1); nvmtl_vk_barrier_site(NVMTL_BARS_ENCODER_END); nvmtl_vk_cmd_barrier(&_cb->_c); nvmtl_hz_shadow(0); } _e78Loose = NO; _g79Bar = NO; nvmtl_enc78_count(E78C_ENDFULL, 1); }
     nvmtl_g79_census();
     nvmtl_hz_encoder_end(&_cb->_c);
+    nvmtl_finish_pass_counters(_cb, _counterEnds, self);
+    _counterEnds = nil;
     [_cb->_stTwins removeAllObjects];   // the next encoder copies each twin in again
     _cb->_nEnd++; nvmtl_enc78_census();
     // The command buffer holds every resource until the GPU is done; the encoder's own binding tables are dead after
@@ -7523,7 +7640,12 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 // The encoder lets go of its command buffer when encoding ends, as Metal's own encoders do. An app's autorelease pool
 // can keep an ended encoder alive for a long time (a benchmark loop that never drains), and a strong reference here kept
 // every such command buffer, and every buffer it used, alive with it: VRAM filled until allocations were refused.
-- (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }
+- (void)endEncoding {
+    if (!_cb) return;
+    nvmtl_finish_pass_counters(_cb, _counterEnds, self);
+    _counterEnds = nil;
+    _cb->_nEnd++; _cb = nil;
+}
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
@@ -7586,6 +7708,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
     e->_cb = self; e->_target = (NVMTLTexture *)d.colorAttachments[0].texture;
+    e->_counterEnds = nvmtl_begin_render_counters(self, d, e);
     if (!_resources) _resources = [NVMTLResSet new];
     if (e->_target) [_resources addObject:e->_target];
     if (d.depthAttachment.texture) [_resources addObject:d.depthAttachment.texture];
@@ -7792,8 +7915,15 @@ static void nvmtl_late_present(void) {
     NVMTLComputeCommandEncoder *e = (NVMTLComputeCommandEncoder *)[self computeCommandEncoder];
     e->_e78Concurrent = t == MTLDispatchTypeConcurrent; return e; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
-    return [self computeCommandEncoderWithDispatchType:d ? d.dispatchType : MTLDispatchTypeSerial]; }
-- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
+    NVMTLComputeCommandEncoder *e = (NVMTLComputeCommandEncoder *)[self computeCommandEncoderWithDispatchType:d.dispatchType];
+    e->_counterEnds = nvmtl_begin_pass_counters(self, d.sampleBufferAttachments, e);
+    return e;
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+    NVMTLBlitCommandEncoder *e = (NVMTLBlitCommandEncoder *)[self blitCommandEncoder];
+    e->_counterEnds = nvmtl_begin_pass_counters(self, d.sampleBufferAttachments, e);
+    return e;
+}
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     if (!nvmtl_vk_sparse_textures_ok()) return nil;   // sparse mapping is the only thing this encoder does
     NVMTLResourceStateCommandEncoder *e = [NVMTLResourceStateCommandEncoder new]; e->_cb = self; _nEnc++; return e;

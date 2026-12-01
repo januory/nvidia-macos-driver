@@ -7309,27 +7309,62 @@ int nvmtl_vk_interval_seconds(const nvmtl_gpu_interval *t, double *start, double
     if (end) *end = (double)(b / 1e9L);
     return 0;
 }
-#define NVMTL_TSPOOL_MAX 256
-static VkQueryPool g_tspool[NVMTL_TSPOOL_MAX]; static unsigned g_ntspool; static pthread_mutex_t g_tspool_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned nvmtl_tspool_cap(void) {
-    static int cap = -1;
-    if (cap < 0) { const char *e = getenv("NVMTL_TSPOOL_KEEP"); int v = e ? atoi(e) : NVMTL_TSPOOL_MAX;
-        cap = v < 0 ? 0 : v > NVMTL_TSPOOL_MAX ? NVMTL_TSPOOL_MAX : v;
-        nvlog("vk: timing query pools recycled (keep <= %d, NVMTL_TSPOOL_KEEP=%s) - one mapped allocation per pool, not per command buffer", cap, e ? e : "unset"); }
-    return (unsigned)cap;
+enum {
+    NVMTL_TSPOOL_MAX = 256,
+    NVMTL_COUNTER_PAGE = 64,
+    NVMTL_OCCLUSION_PAGE = 128
+};
+typedef enum {
+    NVMTL_QUERY_COMMAND_TIME,
+    NVMTL_QUERY_COUNTERS,
+    NVMTL_QUERY_OCCLUSION,
+    NVMTL_QUERY_KINDS
+} nvmtl_query_kind;
+static struct {
+    VkQueryPool pools[NVMTL_TSPOOL_MAX];
+    unsigned count;
+} g_query_pools[NVMTL_QUERY_KINDS];
+static pthread_mutex_t g_query_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_query_pool_once = PTHREAD_ONCE_INIT;
+static unsigned g_query_pool_cap, g_query_pool_count;
+static void nvmtl_query_pool_init(void)
+{
+    const char *value = getenv("NVMTL_TSPOOL_KEEP");
+    const int cap = value ? atoi(value) : NVMTL_TSPOOL_MAX;
+    g_query_pool_cap = cap < 0 ? 0 : cap > NVMTL_TSPOOL_MAX ? NVMTL_TSPOOL_MAX : (unsigned)cap;
+    nvlog("vk: timestamp and occlusion query pools recycled (total keep <= %u, NVMTL_TSPOOL_KEEP=%s)",
+          g_query_pool_cap, value ? value : "unset");
 }
-static VkQueryPool nvmtl_tspool_pop(void) {
-    VkQueryPool q = VK_NULL_HANDLE;
-    if (!nvmtl_tspool_cap()) return q;
-    pthread_mutex_lock(&g_tspool_lock); if (g_ntspool) q = g_tspool[--g_ntspool]; pthread_mutex_unlock(&g_tspool_lock);
-    return q;
+static VkResult nvmtl_query_pool_acquire(nvmtl_query_kind kind, VkQueryPool *out)
+{
+    static const uint32_t sizes[NVMTL_QUERY_KINDS] = { 2, NVMTL_COUNTER_PAGE, NVMTL_OCCLUSION_PAGE };
+    pthread_once(&g_query_pool_once, nvmtl_query_pool_init);
+    if (g_query_pool_cap) {
+        pthread_mutex_lock(&g_query_pool_lock);
+        const unsigned count = g_query_pools[kind].count;
+        if (count) { g_query_pools[kind].count--; g_query_pool_count--; *out = g_query_pools[kind].pools[count - 1]; }
+        pthread_mutex_unlock(&g_query_pool_lock);
+        if (count) return VK_SUCCESS;
+    }
+    VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
+        kind == NVMTL_QUERY_OCCLUSION ? VK_QUERY_TYPE_OCCLUSION : VK_QUERY_TYPE_TIMESTAMP, sizes[kind], 0 };
+    return pvkCreateQueryPool(g_dev, &info, NULL, out);
 }
-static void nvmtl_tspool_push(VkQueryPool q) {
+// Called when a recording is abandoned, or after its fence has completed. Uncertain submissions
+// are quarantined and do not reach this cache. The next owner resets the queries before use.
+static void nvmtl_query_pool_release(nvmtl_query_kind kind, VkQueryPool pool, int reusable)
+{
     int kept = 0;
-    pthread_mutex_lock(&g_tspool_lock);
-    if (g_ntspool < nvmtl_tspool_cap()) { g_tspool[g_ntspool++] = q; kept = 1; }
-    pthread_mutex_unlock(&g_tspool_lock);
-    if (!kept) pvkDestroyQueryPool(g_dev, q, NULL);
+    if (reusable && g_query_pool_cap) {
+        pthread_mutex_lock(&g_query_pool_lock);
+        if (g_query_pool_count < g_query_pool_cap) {
+            g_query_pools[kind].pools[g_query_pools[kind].count++] = pool;
+            g_query_pool_count++;
+            kept = 1;
+        }
+        pthread_mutex_unlock(&g_query_pool_lock);
+    }
+    if (!kept) pvkDestroyQueryPool(g_dev, pool, NULL);
 }
 // Every caller of nvmtl_vk_cmd_begin sees only -1, and the queue's nil for WindowServer used to carry no cause. The
 // reason is logged here with the Vulkan result where there is one. One call site per cause: nvlog throttles by format.
@@ -7372,9 +7407,8 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
     result = pvkBeginCommandBuffer(out->cb, &bi);
     if (result != VK_SUCCESS) { pvkDestroyCommandPool(g_dev, pool, NULL); memset(out, 0, sizeof *out); return nvmtl_cmd_refused(NVMTL_REFUSE_BEGIN, result); }
     if (pvkGetCalibratedTimestampsEXT && g_timestamp_bits) {
-        VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
-        VkQueryPool timing = nvmtl_tspool_pop();
-        if (timing != VK_NULL_HANDLE || pvkCreateQueryPool(g_dev, &qi, NULL, &timing) == VK_SUCCESS) {
+        VkQueryPool timing = VK_NULL_HANDLE;
+        if (nvmtl_query_pool_acquire(NVMTL_QUERY_COMMAND_TIME, &timing) == VK_SUCCESS) {
             out->timing_pool = timing;
             pvkCmdResetQueryPool(out->cb, timing, 0, 2);
             pvkCmdWriteTimestamp(out->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timing, 0);
@@ -8272,7 +8306,7 @@ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
     nvmtl_dwit_mark(c, 0x8000u | (c->fx.total & 0x7FFFu));   // a render pass end: marked, not counted as a dispatch
     c->in_rp = 0; nvmtl_hz_pass_exit(c);
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
-    (void)nvmtl_counter_flush(c); }
+}
 
 static void nvmtl_cmd_retire(nvk_cmdbuf *c)
 {
@@ -8280,7 +8314,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
     nvmtl_counter_retire(c);
     nvmtl_vk_cmd_retire_occlusion(c);
     if (c->timing_pool) {
-        nvmtl_tspool_push((VkQueryPool)c->timing_pool);
+        nvmtl_query_pool_release(NVMTL_QUERY_COMMAND_TIME, (VkQueryPool)c->timing_pool, c->wseq != NVMTL_WSEQ_LOST);
         c->timing_pool = NULL;
     }
     for (unsigned i = 0; i < c->nfb; i++) pvkDestroyFramebuffer(g_dev, (VkFramebuffer)c->fbs[i], NULL);
@@ -10496,7 +10530,6 @@ int nvmtl_vk_cmd_y422_convert(nvk_cmdbuf *c, nvk_buffer *src, size_t src_off, si
     return 0;
 }
 
-enum { NVMTL_OCCLUSION_PAGE = 128 };
 typedef struct nvmtl_occlusion_page {
     struct nvmtl_occlusion_page *next;
     VkQueryPool pool;
@@ -10521,9 +10554,7 @@ int nvmtl_vk_cmd_alloc_occlusion(nvk_cmdbuf *c, uint32_t *query)
     if (!p) {
         p = calloc(1, sizeof *p);
         if (!p) return -1;
-        VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
-                                    VK_QUERY_TYPE_OCCLUSION, NVMTL_OCCLUSION_PAGE, 0 };
-        if (pvkCreateQueryPool(g_dev, &qi, NULL, &p->pool) != VK_SUCCESS) { free(p); return -1; }
+        if (nvmtl_query_pool_acquire(NVMTL_QUERY_OCCLUSION, &p->pool) != VK_SUCCESS) { free(p); return -1; }
         pvkResetQueryPool(g_dev, p->pool, 0, NVMTL_OCCLUSION_PAGE);
         p->base = idx; p->next = c->occlusion_pages; c->occlusion_pages = p;
     }
@@ -10536,7 +10567,8 @@ void nvmtl_vk_cmd_retire_occlusion(nvk_cmdbuf *c)
     nvmtl_occlusion_page *p = c->occlusion_pages;
     while (p) {
         nvmtl_occlusion_page *next = p->next;
-        pvkDestroyQueryPool(g_dev, p->pool, NULL); free(p); p = next;
+        nvmtl_query_pool_release(NVMTL_QUERY_OCCLUSION, p->pool, c->wseq != NVMTL_WSEQ_LOST);
+        free(p); p = next;
     }
     c->occlusion_pages = NULL; c->occlusion_count = 0;
 }
@@ -10557,11 +10589,22 @@ void nvmtl_vk_cmd_end_occlusion(nvk_cmdbuf *c, uint32_t idx)
 
 int nvmtl_vk_cmd_copy_occlusion(nvk_cmdbuf *c, uint32_t first, uint32_t count, nvk_buffer *dst, size_t off)
 {
-    nvmtl_occlusion_page *p = nvmtl_occlusion_find(c, first);
-    if (!p || !count || c->in_rp || first - p->base + count > NVMTL_OCCLUSION_PAGE ||
-        !dst || !dst->buf || off > dst->size || (size_t)count * 8 > dst->size - off) return -1;
-    pvkCmdCopyQueryPoolResults(c->cb, p->pool, first - p->base, count, (VkBuffer)dst->buf, off, 8,
-                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    if (!c || !c->cb || c->in_rp || !count || first >= c->occlusion_count ||
+        count > c->occlusion_count - first || !dst || !dst->buf || (off & 7) ||
+        off > dst->size || count > (dst->size - off) / 8) return -1;
+
+    while (count) {
+        nvmtl_occlusion_page *p = nvmtl_occlusion_find(c, first);
+        if (!p) return -1;
+        uint32_t index = first - p->base;
+        uint32_t run = NVMTL_OCCLUSION_PAGE - index;
+        if (run > count) run = count;
+        pvkCmdCopyQueryPoolResults(c->cb, p->pool, index, run, (VkBuffer)dst->buf, off, 8,
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        first += run;
+        count -= run;
+        off += (size_t)run * 8;
+    }
     return 0;
 }
 
@@ -10572,7 +10615,6 @@ int nvmtl_vk_cmd_set_depth_clip(nvk_cmdbuf *c, int clip)
     return 0;
 }
 
-#define NVMTL_COUNTER_PAGE 64u
 typedef struct nvmtl_counter_state { uint32_t count; nvk_buffer values; } nvmtl_counter_state;
 typedef struct nvmtl_counter_page { struct nvmtl_counter_page *next; VkQueryPool pool; uint32_t used; } nvmtl_counter_page;
 typedef struct { nvmtl_counter_state *state; VkQueryPool pool; uint32_t query, index; } nvmtl_counter_write;
@@ -10599,10 +10641,17 @@ static int nvmtl_counter_flush(nvk_cmdbuf *c)
     nvmtl_counter_recording *r = c->counter_recording;
     if (!r || !r->count) return 0;
     if (c->in_rp) return nvmtl_counter_fail(c);
-    for (size_t i = 0; i < r->count; ++i) {
-        nvmtl_counter_write *w = &r->pending[i];
+    for (size_t i = 0; i < r->count;) {
+        const nvmtl_counter_write *w = &r->pending[i++];
+        uint32_t count = 1;
+        while (i < r->count) {
+            const nvmtl_counter_write *next = &r->pending[i];
+            if (next->state != w->state || next->pool != w->pool ||
+                next->query != w->query + count || next->index != w->index + count) break;
+            i++; count++;
+        }
         nvmtl_counter_memory_barrier(c);
-        pvkCmdCopyQueryPoolResults(c->cb, w->pool, w->query, 1,
+        pvkCmdCopyQueryPoolResults(c->cb, w->pool, w->query, count,
             (VkBuffer)w->state->values.buf, (VkDeviceSize)w->index * 8, 8,
             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
     }
@@ -10614,8 +10663,8 @@ static int nvmtl_counter_reset_finish(nvk_cmdbuf *c, VkCommandBuffer *reset)
 {
     *reset = VK_NULL_HANDLE;
     nvmtl_counter_recording *r = c->counter_recording;
-    if (!r) return 0;
-    if (r->reset_ended || !r->reset.cb || r->reset.in_rp) return nvmtl_counter_fail(c);
+    if (!r || !r->reset.cb) return 0;
+    if (r->reset_ended || r->reset.in_rp) return nvmtl_counter_fail(c);
     if (pvkEndCommandBuffer(r->reset.cb) != VK_SUCCESS) return nvmtl_counter_fail(c);
     r->reset_ended = 1; *reset = (VkCommandBuffer)r->reset.cb;
     return 0;
@@ -10628,7 +10677,8 @@ static void nvmtl_counter_retire(nvk_cmdbuf *c)
     nvmtl_cmd_retire(&r->reset);
     for (nvmtl_counter_page *p = r->pages; p;) {
         nvmtl_counter_page *next = p->next;
-        pvkDestroyQueryPool(g_dev, p->pool, NULL); free(p); p = next;
+        nvmtl_query_pool_release(NVMTL_QUERY_COUNTERS, p->pool, c->wseq != NVMTL_WSEQ_LOST);
+        free(p); p = next;
     }
     free(r->pending); free(r); c->counter_recording = NULL;
 }
@@ -10651,16 +10701,22 @@ void nvmtl_vk_ts_pool_destroy(void *pool)
     if (g_dev && g_state == 1) nvmtl_vk_buffer_destroy(&s->values);
     free(s);
 }
-int nvmtl_vk_cmd_ts_write(nvk_cmdbuf *c, void *pool, uint32_t idx, int barrier)
+int nvmtl_vk_cmd_ts_write(nvk_cmdbuf *c, void *pool, uint32_t idx, int barrier, int deferred)
 {
     nvmtl_counter_state *s = pool;
+    if (c && c->dead) return 0;
     if (!c || !c->cb || !s || idx >= s->count || c->counter_error) return nvmtl_counter_fail(c);
+    const int host_reset = g_host_query_reset && pvkResetQueryPool;
     nvmtl_counter_recording *r = c->counter_recording;
     if (!r) {
         r = calloc(1, sizeof *r);
         if (!r) return nvmtl_counter_fail(c);
         c->counter_recording = r;
-        if (nvmtl_vk_cmd_begin(NULL, &r->reset)) return nvmtl_counter_fail(c);
+        if (!host_reset) {
+            if (nvmtl_vk_cmd_begin(NULL, &r->reset) || r->reset.dead) return nvmtl_counter_fail(c);
+            // The reset rides the timestamp command buffer's submit. It has no independent lifetime sequence.
+            nvmtl_life_abandon();
+        }
     }
     if (r->reset_ended) return nvmtl_counter_fail(c);
     if (r->count == r->capacity) {
@@ -10674,21 +10730,26 @@ int nvmtl_vk_cmd_ts_write(nvk_cmdbuf *c, void *pool, uint32_t idx, int barrier)
     if (!p || p->used == NVMTL_COUNTER_PAGE) {
         p = calloc(1, sizeof *p);
         if (!p) return nvmtl_counter_fail(c);
-        VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
-            VK_QUERY_TYPE_TIMESTAMP, NVMTL_COUNTER_PAGE, 0 };
-        if (pvkCreateQueryPool(g_dev, &qi, NULL, &p->pool) != VK_SUCCESS) { free(p); return nvmtl_counter_fail(c); }
+        if (nvmtl_query_pool_acquire(NVMTL_QUERY_COUNTERS, &p->pool) != VK_SUCCESS) { free(p); return nvmtl_counter_fail(c); }
         p->next = r->pages; r->pages = p;
-        pvkCmdResetQueryPool(r->reset.cb, p->pool, 0, NVMTL_COUNTER_PAGE);
+        // A new page has no in-flight readers. Reset it on the host when supported, saving a
+        // command pool and the extra reset command buffer otherwise needed before this recording.
+        if (host_reset) pvkResetQueryPool(g_dev, p->pool, 0, NVMTL_COUNTER_PAGE);
+        else pvkCmdResetQueryPool(r->reset.cb, p->pool, 0, NVMTL_COUNTER_PAGE);
     }
     uint32_t query = p->used++;
     pvkCmdWriteTimestamp(c->cb, barrier ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
         p->pool, query);
     r->pending[r->count++] = (nvmtl_counter_write){s, p->pool, query, idx};
+    // Pass attachments are read after completion or by an explicit resolve. Keep their result copies
+    // out of the measured passes, and coalesce adjacent query slots when we do copy them.
+    if (deferred) return 0;
     return c->in_rp ? 0 : nvmtl_counter_flush(c);
 }
 int nvmtl_vk_cmd_ts_resolve(nvk_cmdbuf *c, void *pool, uint32_t first, uint32_t count, nvk_buffer *dst, size_t off)
 {
     nvmtl_counter_state *s = pool;
+    if (c && c->dead) return 0;
     if (!c || !c->cb || !s || !count || first > s->count || count > s->count-first ||
         !dst || !dst->buf || (off & 7) || off > dst->size || (size_t)count*8 > dst->size-off || c->in_rp)
         return nvmtl_counter_fail(c);

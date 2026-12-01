@@ -249,7 +249,7 @@ int nvmtl_vk_cmd_alloc_occlusion(nvk_cmdbuf *c, uint32_t *query);
 void nvmtl_vk_cmd_retire_occlusion(nvk_cmdbuf *c);
 void *nvmtl_vk_ts_pool_create(uint32_t count);
 void nvmtl_vk_ts_pool_destroy(void *pool);
-int  nvmtl_vk_cmd_ts_write(nvk_cmdbuf *c, void *pool, uint32_t idx, int barrier);
+int  nvmtl_vk_cmd_ts_write(nvk_cmdbuf *c, void *pool, uint32_t idx, int barrier, int deferred);
 int  nvmtl_vk_cmd_ts_resolve(nvk_cmdbuf *c, void *pool, uint32_t first, uint32_t count, nvk_buffer *dst, size_t off);
 int  nvmtl_vk_ts_read(void *pool, uint32_t first, uint32_t count, uint64_t *out);
 int  nvmtl_vk_gpu_timestamp(uint64_t *cpu_ns, uint64_t *gpu);

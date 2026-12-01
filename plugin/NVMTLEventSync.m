@@ -728,7 +728,11 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         }
         if (!part->commands.cb) return NO;
         if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
-            if (!nvmtl_evfold_on() || (_nextSubmit + 1 >= _parts.count && (part->signalEvent || part->signals.count))) return NO;
+            if (!nvmtl_evfold_on()) return NO;
+            // The queue's earlier GPU work has already been submitted. A signal-only
+            // tail has no GPU work to issue before the next reservation. Leave the
+            // signal to the execution worker, without promising it to other queues.
+            if (_nextSubmit + 1 == _parts.count && (part->signalEvent || part->signals.count)) return YES;
             [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             nvmtl_vk_cmd_abandon(&part->commands);

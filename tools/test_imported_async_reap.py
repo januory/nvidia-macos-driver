@@ -78,7 +78,7 @@ static void nvmtl_fx_note_buffer_gone(nvk_buffer *b, uint32_t where) {{ (void)b;
 static void nvmtl_live_relabel(nvk_buffer *b, uint32_t kind) {{ (void)b; (void)kind; }}
 static void nvmtl_live_remove(nvk_buffer *b) {{ (void)b; }}
 static void pool_buffer_release(nvk_buffer *b) {{ (void)b; }}
-static void nvmtl_vk_budget_discharge(uint64_t bytes) {{ (void)bytes; }}
+static void nvmtl_vk_budget_note_free(void) {{}}
 
 static _Atomic unsigned g_destroy_buf_n, g_free_mem_n, g_unmap_n;
 static _Atomic uint64_t g_last_free_tid, g_last_unmap_tid;

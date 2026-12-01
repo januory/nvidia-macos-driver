@@ -9,8 +9,11 @@ Compiles the production bpark + buffer-grace + nvmtl_vk_buffer_retire straight f
      with 0 corrupted words and parks it for zero-alloc reuse once g_cmd_finished_seq catches up.
   2. 2.9 FIFO thrash fix (driver.log:241-243 '128 parked, 0 reused, 96 evicted'): a 96-buffer cyclic OpenCL step
      (64 small <16 KiB Managed NoCopy buffers + 32 >=1 MiB Private res3 buffers) achieves 96/96 reuse and 0 evictions.
-  3. bind_lost buffers never enter g_bpark, and total parked bytes stay <= NVMTL_BUFPARK_BYTES (1024 MiB)."""
+  3. bind_lost buffers never enter g_bpark, and total parked bytes stay <= NVMTL_BUFPARK_BYTES (1024 MiB).
+  4. A VRAM request takes only the oldest completed backing it needs from the budgeted heap before paging.
+     A real device allocation failure gets one retry after trimming, even when the budget admitted it."""
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,6 +35,10 @@ grace_decl = vk_c[vk_c.index('typedef struct nvmtl_bgrace'):vk_c.index('static v
 bpark_slice = vk_c[vk_c.index('#define NVMTL_BUFPARK_N'):vk_c.index('static int nvmtl_vk_buffer_create_body(')]
 retire_slice = vk_c[vk_c.index('static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);'):
                     vk_c.index('\nvoid nvmtl_vk_image_destroy(nvk_image *i)')]
+wall_start = re.search(r'^static int nvmtl_vk_vram_wall\([^\n]+\)\n\{', vk_c, re.M).start()
+wall = vk_c[wall_start:vk_c.index('\n}', wall_start) + 2]
+allocate = ('nvmtl_vk_alloc_local_mem(&info, &mem)' if 'static VkResult nvmtl_vk_alloc_local_mem(' in bpark_slice
+            else 'pvkAllocateMemory(g_dev, &info, NULL, &mem)')
 
 check('NVMTL_BUFPARK_N is 256', '#define NVMTL_BUFPARK_N     256' in bpark_slice)
 
@@ -49,6 +56,15 @@ HARNESS = f'''
 typedef void *VkDevice;
 typedef void *VkBuffer;
 typedef void *VkDeviceMemory;
+typedef int VkResult;
+typedef struct {{ unsigned memoryTypeIndex; uint64_t allocationSize; }} VkMemoryAllocateInfo;
+enum {{ VK_SUCCESS = 0, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_OUT_OF_HOST_MEMORY = -1,
+        VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1 }};
+static const struct {{
+    unsigned memoryTypeCount;
+    struct {{ unsigned heapIndex; }} memoryTypes[3];
+    struct {{ unsigned flags; }} memoryHeaps[3];
+}} g_memp = {{ 3, {{{{0}}, {{1}}, {{2}}}}, {{{{1}}, {{0}}, {{1}}}} }};
 {nvk_buf_decl}
 
 enum {{ NVMTL_LV_DYING = 1, NVMTL_LV_PARKED = 2, NVMTL_FX_POOLED = 1, NVMTL_FX_PLACED = 2, NVMTL_FX_PARKED = 4, NVP_BUFDEL = 3 }};
@@ -61,6 +77,9 @@ static int g_bar1_off;
 static uint64_t g_bind_lost, g_bind_lost_bytes;
 static _Atomic uint64_t g_cmd_submitted;
 static uint64_t g_cmd_finished_seq;
+static _Atomic int g_budget_stale;
+static uint64_t g_used, g_release_charge;
+static unsigned g_purges, g_pages;
 
 static void nvlog(const char *fmt, ...) {{ (void)fmt; }}
 static uint64_t nvmtl_perf_now(void) {{ return 0; }}
@@ -69,10 +88,19 @@ static void nvmtl_fx_note_buffer_gone(nvk_buffer *b, uint32_t where) {{ (void)b;
 static void nvmtl_live_relabel(nvk_buffer *b, uint32_t kind) {{ (void)b; (void)kind; }}
 static void nvmtl_live_remove(nvk_buffer *b) {{ (void)b; }}
 static void pool_buffer_release(nvk_buffer *b) {{ (void)b; }}
-static void nvmtl_vk_budget_discharge(uint64_t bytes) {{ (void)bytes; }}
+static void nvmtl_vk_budget_note_free(void) {{ g_used -= g_release_charge; }}
 static int nvmtl_imported_reap_enqueue(const nvk_buffer *b) {{ (void)b; return 0; }}
 
 static _Atomic unsigned g_destroyed, g_freed;
+static unsigned g_allocation_calls, g_frees_to_succeed;
+static VkResult g_alloc_error;
+static VkResult pvkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *info, const void *a, VkDeviceMemory *m) {{
+    (void)d; (void)info; (void)a;
+    g_allocation_calls++;
+    if (g_alloc_error == VK_ERROR_OUT_OF_HOST_MEMORY || g_freed < g_frees_to_succeed) return g_alloc_error;
+    *m = (VkDeviceMemory)0x100;
+    return VK_SUCCESS;
+}}
 static void mock_DestroyBuffer(VkDevice d, VkBuffer b, const void *a) {{ (void)d; (void)b; (void)a; atomic_fetch_add(&g_destroyed, 1); }}
 static void mock_FreeMemory(VkDevice d, VkDeviceMemory m, const void *a) {{ (void)d; (void)m; (void)a; atomic_fetch_add(&g_freed, 1); }}
 static void mock_UnmapMemory(VkDevice d, VkDeviceMemory m) {{ (void)d; (void)m; }}
@@ -84,6 +112,24 @@ static void (*pvkUnmapMemory)(VkDevice, VkDeviceMemory) = mock_UnmapMemory;
 {bpark_slice}
 {retire_slice}
 
+#define MiB (UINT64_C(1) << 20)
+static int nvmtl_vk_vram_heap_index(void) {{ return 0; }}
+static uint64_t nvmtl_vk_headroom_eff(uint64_t bd, int ms) {{ (void)bd; (void)ms; return 32 * MiB; }}
+static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev, uint64_t *bd, uint64_t *used, int *ms) {{
+    *bd = 512 * MiB; *used = g_used; *freev = *bd - *used; *ms = 1;
+    return want + 32 * MiB > *freev;
+}}
+static uint64_t purge(uint64_t want) {{ (void)want; g_purges++; return 0; }}
+static uint64_t evict(uint64_t want) {{ (void)want; g_pages++; return 0; }}
+static uint64_t (*nvmtl_reclaim_hook)(uint64_t) = purge;
+static uint64_t (*nvmtl_res2_evict_hook)(uint64_t) = evict;
+static void (*nvmtl_res2_pressure_hook)(uint64_t);
+static int nvmtl_res2_evict_off(void) {{ return 0; }}
+static __thread int t_in_reclaim;
+static uint64_t g_res1_calls, g_res1_credit, g_res1_seen_free, g_res1_admit;
+static uint64_t g_res2_evict_calls, g_res2_evict_won;
+{wall}
+
 static uintptr_t g_next_id = 100;
 static nvk_buffer fresh_buf(size_t sz, int host_vis, void *backing) {{
     nvk_buffer b;
@@ -94,6 +140,7 @@ static nvk_buffer fresh_buf(size_t sz, int host_vis, void *backing) {{
     b.map = host_vis ? (backing ? backing : (void *)(0x200000 + id * 0x1000)) : NULL;
     b.size = sz;
     b.alloc = sz;
+    b.mtype1 = host_vis ? 2 : 1;
     b.fresh = host_vis ? 1 : 0;
     g_alloc_bytes += sz;
     g_buf_made++;
@@ -201,12 +248,57 @@ int main(void) {{
         nvmtl_vk_buffer_retire(&big);
     }}
     int budget_ok = (g_bpark_n == 4 && g_bpark_bytes == (1024ull << 20) && atomic_load(&g_bpark_evicted) == 1);
-    bpark_drain_private();
-    budget_ok = budget_ok && (g_bpark_n == 0 && g_bpark_bytes == 0);
+    while (g_bpark_n) bpark_free(&g_bpark[--g_bpark_n]);
+    g_bpark_bytes = 0;
 
-    printf("%u %u %d %d %d %u %d %d\\n",
+    nvk_buffer shared = fresh_buf(32 * MiB, 1, NULL);
+    nvk_buffer spilled = fresh_buf(32 * MiB, 0, NULL);
+    spilled.sysmem = 1; spilled.mtype1 = 2;
+    nvk_buffer other_heap = fresh_buf(32 * MiB, 0, NULL);
+    other_heap.mtype1 = 3;
+    nvk_buffer oldest = fresh_buf(32 * MiB, 0, NULL);
+    nvk_buffer newest = fresh_buf(64 * MiB, 0, NULL);
+    VkBuffer keep[] = {{ shared.buf, spilled.buf, other_heap.buf, newest.buf }};
+    nvmtl_vk_buffer_retire(&shared);
+    nvmtl_vk_buffer_retire(&spilled);
+    nvmtl_vk_buffer_retire(&other_heap);
+    nvmtl_vk_buffer_retire(&oldest);
+    nvmtl_vk_buffer_retire(&newest);
+    atomic_store(&g_cmd_submitted, 21);
+    nvk_buffer inflight = fresh_buf(128 * MiB, 0, NULL);
+    nvmtl_vk_buffer_retire(&inflight);
+
+    g_used = 448 * MiB;
+    g_release_charge = 32 * MiB;
+    unsigned freed = g_freed;
+    const int impossible = nvmtl_vk_vram_wall(256 * MiB, NULL, NULL, NULL, NULL, 1);
+    const int retained = impossible && g_bpark_n == 5 && g_freed == freed;
+    g_purges = g_pages = 0;
+    const int gate = nvmtl_vk_vram_wall(64 * MiB, NULL, NULL, NULL, NULL, 1);
+    int admitted = !gate && g_bpark_n == 4 && g_bpark_bytes == 160 * MiB
+        && g_bg.ncool == 1 && g_freed == freed + 1 && !g_purges && !g_pages;
+    for (unsigned k = 0; k < sizeof keep / sizeof keep[0]; k++)
+        admitted = admitted && g_bpark[k].buf == keep[k];
+
+    VkMemoryAllocateInfo info = {{ 0, 48 * MiB }};
+    VkDeviceMemory mem = NULL;
+    freed = g_freed;
+    g_frees_to_succeed = freed + 1;
+    g_alloc_error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const VkResult result = {allocate};
+    const int retried = result == VK_SUCCESS && mem && g_allocation_calls == 2
+        && g_freed == freed + 1 && g_bpark_n == 3 && g_bg.ncool == 1;
+    g_alloc_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+    mem = NULL;
+    freed = g_freed;
+    g_allocation_calls = 0;
+    const VkResult host_error = {allocate};
+    const int passed_host_error = host_error == VK_ERROR_OUT_OF_HOST_MEMORY && !mem
+        && g_allocation_calls == 1 && g_freed == freed;
+
+    printf("%u %u %d %d %d %u %d %d %d %d %d %d\\n",
            neg_wrong, prod_wrong, prod_reused, held_while_inflight, parked_after_fence, hits,
-           bind_lost_rejected, budget_ok);
+           bind_lost_rejected, budget_ok, retained, admitted, retried, passed_host_error);
     return 0;
 }}
 '''
@@ -224,7 +316,8 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-bpark-grace-') as d:
         out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         check('harness exited 0', out.returncode == 0, out.stderr[-400:])
         if out.returncode == 0:
-            neg_w, prod_w, prod_reused, held96, parked96, hits96, lost_rej, bud_ok = map(int, out.stdout.split())
+            (neg_w, prod_w, prod_reused, held96, parked96, hits96, lost_rej, bud_ok,
+             retained, admitted, retried, host_error) = map(int, out.stdout.split())
             check('negative control (Cache128 hazard): un-graced retire corrupts in-flight producer words',
                   neg_w == 65536, f'{neg_w}/65536 corrupted')
             check('grace-gated retire prevents Cache128 in-flight overwrite (0 wrong words) and reuses after fence',
@@ -235,6 +328,10 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-bpark-grace-') as d:
                   hits96 == 96, f'{hits96}/96 hits')
             check('bind_lost buffer is excluded from g_bpark', lost_rej == 1)
             check('1024 MiB park byte ceiling evicts oldest buffer cleanly', bud_ok == 1)
+            check('retains cached backing if it cannot cover the budget deficit', retained == 1)
+            check('admits before purging or paging, preserving other heaps and in-flight backing', admitted == 1)
+            check('retries an RM out-of-device-memory failure once after trimming the target heap', retried == 1)
+            check('passes through out-of-host-memory without flushing the device cache', host_error == 1)
 
 print('PASS' if not fails else f'FAILED {fails}')
 sys.exit(1 if fails else 0)

@@ -3,10 +3,12 @@
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-events = (root / 'plugin/NVMTLEventSync.m').read_text()
+event_source = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'plugin/NVMTLEventSync.m'
+events = event_source.read_text()
 start = events.index('static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(')
 prepare_start = events.index('static void nvmtl_prepare_submission_copies(', start)
 helper = events[start:prepare_start]
@@ -154,12 +156,14 @@ static unsigned begins, waits, finishes, scheduled;
 static int submitResult; static BOOL allocationFails;
 static unsigned char *testGPU; static unsigned char expectedPixel, writtenPixel;
 static int nvmtl_gsub_cap(void) { return 8; }
-static BOOL nvmtl_evfold_on(void) { return NO; }
+static BOOL foldEmptyParts;
+static unsigned foldPromises;
+static BOOL nvmtl_evfold_on(void) { return foldEmptyParts; }
 static uint64_t nvmtl_evfold_promised(id event) { return 0; }
 static void nvmtl_evfold_census(void *counter, const char *message) {}
-static void nvmtl_evfold_promise_part(id part) {}
+static void nvmtl_evfold_promise_part(id part) { (void)part; foldPromises++; }
 static void nvmtl_gsub_census(void) {}
-static BOOL nvmtl_skip_empty_on(void) { return NO; }
+static BOOL nvmtl_skip_empty_on(void) { return foldEmptyParts; }
 static void nvmtl_vk_cmd_abandon(Commands *cmd) { cmd->cb=NULL; }
 static nvmtl_inflight *nvmtl_vk_inflight_new(void) { return allocationFails ? NULL : calloc(1,sizeof(nvmtl_inflight)); }
 static void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
@@ -270,6 +274,24 @@ int main(void) { @autoreleasepool {
         assert([marking nvmtlSubmitAhead] && begins==before+1 && p->inflight);
         assert([marking nvmtlAdvancePart] && marking->_executionDone && !marking->_cbError);
     }
+    // A terminal signal can leave room for the next queue reservation before
+    // the worker reaches it. It must neither submit GPU work nor promise a
+    // signal to another queue. Check the individual and batched event forms.
+    foldEmptyParts=YES;
+    event->expected=cpu[0];
+    for (unsigned batched=0; batched<2; batched++) {
+        NVMTLCommandBuffer *signal=makeCommand(nil,batched?nil:event);
+        NVMTLSubmissionPart *tail=signal->_parts.lastObject;
+        tail->encoders=0;
+        if (batched) tail->signals=@[@[event,@1]];
+        const unsigned before=begins, signalsBefore=event->signals, promisesBefore=foldPromises;
+        assert([signal nvmtlSubmitAhead] && "a terminal event must not block the next reservation");
+        assert(begins==before && event->signals==signalsBefore && foldPromises==promisesBefore);
+        assert(tail->commands.cb && !signal->_nextPart && !signal->_executionDone);
+        assert([signal nvmtlAdvancePart] && signal->_executionDone && !signal->_cbError);
+        assert(begins==before && event->signals==signalsBefore+1 && foldPromises==promisesBefore);
+    }
+    foldEmptyParts=NO;
     // WindowServer with the kernel marks on. A surface's pending mark holds its swap and any CPU page-off, so it must
     // stay until every write to the surface in flight has landed; with the page-off wait (KERNEL_HALF=1) the commit also
     // marks the VRAM newest, and without it (a plugin paired with an older accelerator) it must not.

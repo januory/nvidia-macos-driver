@@ -3,10 +3,10 @@
 
 Compiles the production bpark + buffer-grace + nvmtl_vk_buffer_retire straight from plugin/nvmtl_vk.c and checks:
   1. Cache128 data-error regression (outputs/Cache128-test-ve-veri-hatasi-20261025.txt): when an ahead-submitted (G-SUB)
-     producer command buffer is still in flight (g_cmd_submitted > g_cmd_finished_seq) and the owner retires its buffer,
+     producer command buffer is still in flight (live in the begin-id registry) and the owner retires its buffer,
      an un-graced retire (negative control) hands the same backing memory to the next allocation and corrupts the
      in-flight GPU read when the next caller uploads bytes; production nvmtl_vk_buffer_retire holds the buffer in g_bg
-     with 0 corrupted words and parks it for zero-alloc reuse once g_cmd_finished_seq catches up.
+     with 0 corrupted words and parks it for zero-alloc reuse once the registry's low-water mark passes it.
   2. 2.9 FIFO thrash fix (driver.log:241-243 '128 parked, 0 reused, 96 evicted'): a 96-buffer cyclic OpenCL step
      (64 small <16 KiB Managed NoCopy buffers + 32 >=1 MiB Private res3 buffers) achieves 96/96 reuse and 0 evictions.
   3. bind_lost buffers never enter g_bpark, and total parked bytes stay <= NVMTL_BUFPARK_BYTES (1024 MiB).
@@ -31,7 +31,10 @@ def check(name, ok, detail=''):
 
 
 nvk_buf_decl = vk_h[vk_h.index('typedef struct { void *buf;'):vk_h.index('} nvk_buffer;') + len('} nvk_buffer;')]
+release_fn = re.search(r'^typedef void \(\*nvmtl_buffer_release_fn\).*?;$', vk_h, re.M)[0]
 grace_decl = vk_c[vk_c.index('typedef struct nvmtl_bgrace'):vk_c.index('static void nvmtl_live_add(')]
+# The production begin-id registry: the horizon a freed buffer is stamped with and the low-water release mark.
+life_registry = vk_c[vk_c.index('/* Live command-buffer registry:'):vk_c.index('static void nvmtl_vk_texel_view_destroy_now')]
 bpark_slice = vk_c[vk_c.index('#define NVMTL_BUFPARK_N'):vk_c.index('static int nvmtl_vk_buffer_create_body(')]
 retire_slice = vk_c[vk_c.index('static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);'):
                     vk_c.index('\nvoid nvmtl_vk_image_destroy(nvk_image *i)')]
@@ -66,6 +69,7 @@ static const struct {{
     struct {{ unsigned flags; }} memoryHeaps[3];
 }} g_memp = {{ 3, {{{{0}}, {{1}}, {{2}}}}, {{{{1}}, {{0}}, {{1}}}} }};
 {nvk_buf_decl}
+{release_fn}
 
 enum {{ NVMTL_LV_DYING = 1, NVMTL_LV_PARKED = 2, NVMTL_FX_POOLED = 1, NVMTL_FX_PLACED = 2, NVMTL_FX_PARKED = 4, NVP_BUFDEL = 3 }};
 static VkDevice g_dev = (void *)0x1;
@@ -75,8 +79,10 @@ static _Atomic uint64_t g_buf_made, g_buf_gone;
 static size_t g_bar1_bytes;
 static int g_bar1_off;
 static uint64_t g_bind_lost, g_bind_lost_bytes;
-static _Atomic uint64_t g_cmd_submitted;
-static uint64_t g_cmd_finished_seq;
+/* The counters and lock the production begin-id registry shares with the rest of the plugin; the registry itself
+   (nvmtl_life_begin / nvmtl_grace_horizon / nvmtl_grace_drained) is extracted from plugin/nvmtl_vk.c below. */
+static _Atomic uint64_t g_cmd_submitted, g_cmd_abandoned;
+static pthread_mutex_t g_grace_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_budget_stale;
 static uint64_t g_used, g_release_charge;
 static unsigned g_purges, g_pages;
@@ -108,9 +114,16 @@ static void (*pvkDestroyBuffer)(VkDevice, VkBuffer, const void *) = mock_Destroy
 static void (*pvkFreeMemory)(VkDevice, VkDeviceMemory, const void *) = mock_FreeMemory;
 static void (*pvkUnmapMemory)(VkDevice, VkDeviceMemory) = mock_UnmapMemory;
 
+{life_registry}
 {grace_decl}
 {bpark_slice}
 {retire_slice}
+
+static uint64_t begin_recording(void) {{
+    uint64_t id = 0;
+    nvmtl_life_begin(&id);
+    return id;
+}}
 
 #define MiB (UINT64_C(1) << 20)
 static int nvmtl_vk_vram_heap_index(void) {{ return 0; }}
@@ -147,7 +160,7 @@ static nvk_buffer fresh_buf(size_t sz, int host_vis, void *backing) {{
     return b;
 }}
 
-/* Negative control: pre-fix retire that parked straight into g_bpark without checking g_cmd_finished_seq. */
+/* Negative control: pre-fix retire that parked straight into g_bpark without checking the grace mark. */
 static void ungraced_retire(nvk_buffer *b) {{
     nvmtl_bpark_put_now(b);
 }}
@@ -159,9 +172,8 @@ static unsigned run_cache128_scenario(int use_production_grace, int *reused_afte
     uint32_t *mem2 = malloc(NWORDS * sizeof(uint32_t));
     const size_t logical_sz = 68ull << 20;
 
-    /* Producer encodes & ahead-submits seq 10 (GPU still at seq 9), then releases its buffer handle. */
-    atomic_store(&g_cmd_submitted, 10);
-    __atomic_store_n(&g_cmd_finished_seq, 9, __ATOMIC_RELEASE);
+    /* Producer begins (its command buffer is in flight and still live in the registry) and releases its buffer handle. */
+    const uint64_t producer = begin_recording();
     nvk_buffer prod = fresh_buf(logical_sz, 1, mem1);
     void *orig_vkbuf = prod.buf;
     for (unsigned i = 0; i < NWORDS; i++) ((uint32_t *)prod.map)[i] = 0xA5A50000u ^ i;
@@ -183,8 +195,8 @@ static unsigned run_cache128_scenario(int use_production_grace, int *reused_afte
         if (mem1[i] != (0xA5A50000u ^ i)) wrong++;
     }}
 
-    /* Now seq 10 & 11 complete on the GPU. */
-    __atomic_store_n(&g_cmd_finished_seq, 10, __ATOMIC_RELEASE);
+    /* Now the producer's command buffer retires. */
+    nvmtl_life_untrack(producer);
     nvmtl_buffer_grace_reap();
 
     nvk_buffer after_fence;
@@ -212,8 +224,7 @@ int main(void) {{
     atomic_store(&g_bpark_evicted, 0);
 
     nvk_buffer step[96];
-    atomic_store(&g_cmd_submitted, 20);
-    __atomic_store_n(&g_cmd_finished_seq, 19, __ATOMIC_RELEASE);
+    const uint64_t step_cb = begin_recording();
     for (unsigned i = 0; i < 96; i++) {{
         size_t sz = (i < 64) ? (256u + i * 64u) : ((1u << 20) + (i - 64) * 65536u);
         int hv = (i < 64) ? 1 : 0;
@@ -221,7 +232,7 @@ int main(void) {{
         nvmtl_vk_buffer_retire(&step[i]);
     }}
     int held_while_inflight = (g_bpark_n == 0 && g_bg.ncool == 96);
-    __atomic_store_n(&g_cmd_finished_seq, 20, __ATOMIC_RELEASE);
+    nvmtl_life_untrack(step_cb);
     nvmtl_buffer_grace_reap();
     int parked_after_fence = (g_bpark_n == 96 && g_bg.ncool == 0 && atomic_load(&g_bpark_evicted) == 0);
 
@@ -235,6 +246,24 @@ int main(void) {{
             nvmtl_vk_buffer_destroy(&got);
         }}
     }}
+
+    /* A command buffer that began before the app freed the buffer but is committed after it can still read the handle
+       it recorded. A newer command buffer that begins after the free and submits and completes FIRST must not release
+       it: the registry's low-water mark is still the older begin id, and a submit count would already have passed it. */
+    const uint64_t slow = begin_recording();
+    nvk_buffer begun = fresh_buf(1u << 20, 0, NULL);
+    nvmtl_vk_buffer_retire(&begun);
+    const int begun_held = (g_bpark_n == 0 && g_bg.ncool == 1);
+    const uint64_t fast = begin_recording();
+    nvmtl_life_untrack(fast);       /* begun after the free, committed and completed before the older command buffer */
+    nvmtl_buffer_grace_reap();
+    const int begun_still_held = (g_bpark_n == 0 && g_bg.ncool == 1);
+    nvmtl_life_untrack(slow);       /* the older command buffer finally submits and completes */
+    nvmtl_buffer_grace_reap();
+    const int begun_parked = (g_bpark_n == 1 && g_bg.ncool == 0);
+    const int begun_horizon = begun_held && begun_still_held && begun_parked;
+    while (g_bpark_n) bpark_free(&g_bpark[--g_bpark_n]);
+    g_bpark_bytes = 0;
 
     /* bind_lost buffer must NOT be parked. */
     nvk_buffer lost = fresh_buf(1u << 20, 0, NULL);
@@ -264,7 +293,7 @@ int main(void) {{
     nvmtl_vk_buffer_retire(&other_heap);
     nvmtl_vk_buffer_retire(&oldest);
     nvmtl_vk_buffer_retire(&newest);
-    atomic_store(&g_cmd_submitted, 21);
+    begin_recording();   /* a still-recording command buffer holds the next buffer: the budget arms below expect that */
     nvk_buffer inflight = fresh_buf(128 * MiB, 0, NULL);
     nvmtl_vk_buffer_retire(&inflight);
 
@@ -296,9 +325,9 @@ int main(void) {{
     const int passed_host_error = host_error == VK_ERROR_OUT_OF_HOST_MEMORY && !mem
         && g_allocation_calls == 1 && g_freed == freed;
 
-    printf("%u %u %d %d %d %u %d %d %d %d %d %d\\n",
+    printf("%u %u %d %d %d %u %d %d %d %d %d %d %d\\n",
            neg_wrong, prod_wrong, prod_reused, held_while_inflight, parked_after_fence, hits,
-           bind_lost_rejected, budget_ok, retained, admitted, retried, passed_host_error);
+           begun_horizon, bind_lost_rejected, budget_ok, retained, admitted, retried, passed_host_error);
     return 0;
 }}
 '''
@@ -316,7 +345,7 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-bpark-grace-') as d:
         out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         check('harness exited 0', out.returncode == 0, out.stderr[-400:])
         if out.returncode == 0:
-            (neg_w, prod_w, prod_reused, held96, parked96, hits96, lost_rej, bud_ok,
+            (neg_w, prod_w, prod_reused, held96, parked96, hits96, begun_ok, lost_rej, bud_ok,
              retained, admitted, retried, host_error) = map(int, out.stdout.split())
             check('negative control (Cache128 hazard): un-graced retire corrupts in-flight producer words',
                   neg_w == 65536, f'{neg_w}/65536 corrupted')
@@ -326,6 +355,8 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-bpark-grace-') as d:
                   held96 == 1 and parked96 == 1)
             check('96-buffer second iteration achieves 96/96 reuse hits (was 0/96 with NVMTL_BUFPARK_N=32)',
                   hits96 == 96, f'{hits96}/96 hits')
+            check('a begun-but-unsubmitted command buffer holds a freed buffer until it completes, even when a newer command buffer submits and finishes first',
+                  begun_ok == 1)
             check('bind_lost buffer is excluded from g_bpark', lost_rej == 1)
             check('1024 MiB park byte ceiling evicts oldest buffer cleanly', bud_ok == 1)
             check('retains cached backing if it cannot cover the budget deficit', retained == 1)

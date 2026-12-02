@@ -38,12 +38,12 @@ typedef enum {
 
 // Decide how to submit a new upload to an image. If a previous async upload to THIS image is still in
 // flight, it must be finished first: its handle is returned through *finish_first (0 means none). The submit
-// mode is async only when the flag is on.
-static inline nvmtl_up_submit nvmtl_up_before_upload(const nvmtl_up_state *s, int async_flag,
+// mode is async only when the flag is on and the image controls the lifetime and writes to its backing.
+static inline nvmtl_up_submit nvmtl_up_before_upload(const nvmtl_up_state *s, int async_flag, int exclusive_backing,
                                                      uint64_t *finish_first)
 {
     *finish_first = s ? s->infl : 0;
-    return async_flag ? NVMTL_UP_SUBMIT_ASYNC : NVMTL_UP_SUBMIT_WAIT;
+    return async_flag && exclusive_backing ? NVMTL_UP_SUBMIT_ASYNC : NVMTL_UP_SUBMIT_WAIT;
 }
 
 // What a consumer (destroy, readback, CPU map, surface-out) must finish before touching the image's memory:

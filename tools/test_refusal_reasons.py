@@ -112,19 +112,19 @@ with tempfile.TemporaryDirectory() as blame:
     assert build_run('c', plugin_fixture, ['-I', blame]).returncode != 0, 'a text that blames one cause must fail the plugin arms'
 
 # ---- the call sites use the helpers ----------------------------------------------------------------------------
-body = cut(vk, 'int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)', '\nstatic pthread_mutex_t g_rpv_lock')
-assert 'return -1' not in body, 'nvmtl_vk_cmd_begin must not refuse without a cause'
+body = cut(vk, 'int nvmtl_vk_cmd_begin_idle(nvk_queue *q, nvk_cmdbuf *out)', '\nvoid nvmtl_vk_cmd_track_resources(')
+assert 'return -1' not in body, 'command buffer creation must not refuse without a cause'
 for why in ('BACKEND_DOWN', 'POOL', 'ALLOC', 'BEGIN'):
     assert body.count('nvmtl_cmd_refused(NVMTL_REFUSE_%s,' % why) == 1, why
 assert re.search(r'nvmtl_cmd_refused\(NVMTL_REFUSE_BACKEND_DOWN, 0\)', body)
-refused = cut(vk, 'static int nvmtl_cmd_refused(', '\nint nvmtl_vk_cmd_begin(')
+refused = cut(vk, 'static int nvmtl_cmd_refused(', '\nint nvmtl_vk_cmd_begin_idle(')
 # nvlog throttles by format string: one call site per cause, so a flood of one cannot hide the first line of another
 assert refused.count('nvlog(') == 4, 'one nvlog call site per cause'
 for why in ('BACKEND_DOWN', 'POOL', 'ALLOC', 'BEGIN'):
     assert ('NVMTL_REFUSE_TEXT_%s' % why) in refused, why
 assert 'nvmtl_refusal_logworthy' not in vk and 'nvmtl_refusal_logworthy' not in queue, 'nvlog already throttles; a second throttle hides lines'
 qbody = cut(queue, '- (id<MTLCommandBuffer>)commandBuffer {', '- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences')
-assert 'nvmtl_vk_cmd_begin(&_q, &cb->_c)' in qbody and 'getprogname()' in qbody and 'return nil' in qbody
+assert 'nvmtl_vk_cmd_begin_idle(&_q, &cb->_c)' in qbody and 'getprogname()' in qbody and 'return nil' in qbody
 cb = cut(kms, 'static NvBool kms_ioctl_common(', '\nextern "C" {')
 assert 'kms_ioctl_refusal(haveOpen, pmReady, tryPm, false)' in cb and 'kms_refusal_logworthy(n)' in cb
 assert 'if (!ret)' in cb, 'only a refused ioctl is reported'

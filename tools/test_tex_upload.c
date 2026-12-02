@@ -40,7 +40,7 @@ static void model_finish(img_t *im, uint64_t handle) {
 // --- operations, WITH the guards (the real design) -------------------------------------------------------
 static void op_upload(img_t *im, int async_flag, int data) {
     uint64_t finish_first = 0;
-    nvmtl_up_submit mode = nvmtl_up_before_upload(&im->up, async_flag, &finish_first);
+    nvmtl_up_submit mode = nvmtl_up_before_upload(&im->up, async_flag, 1, &finish_first);
     if (finish_first) model_finish(im, finish_first);     // serialize same-image / wait-on-reuse
     // overwrite staging/texture now that any prior copy is done
     CHECK(!im->gpu_copying, "upload must not overwrite while a copy is in flight");
@@ -80,6 +80,12 @@ int main(void) {
       CHECK(nvmtl_up_before_consume(&im.up) == 0, "consume guard is a no-op on the sync path");
       CHECK(op_readback(&im) == 42, "sync readback sees the data");
       op_destroy(&im); }
+
+    // A buffer alias needs the normal presubmit path to drain earlier writes to the shared bytes.
+    { nvmtl_up_state up = {0};
+      uint64_t finish_first = 0;
+      CHECK(nvmtl_up_before_upload(&up, 1, 0, &finish_first) == NVMTL_UP_SUBMIT_WAIT,
+            "shared backing retains presubmit ordering with async uploads enabled"); }
 
     // async destroy-with-inflight: must finish before free (the #96 case)
     { img_t im = {0};

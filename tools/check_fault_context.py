@@ -63,7 +63,7 @@ hooks = [
     ("nvmtl_vk.c", r"holds handle 0x%016llx: bit 62", 1),                                # the full gpuResourceID the kernel masked
     ("nvmtl_vk.c", r"nvmtl_dwit_mark\(c, c->fx.total\);", 4),                           # a witness word after every compute dispatch form
     ("nvmtl_vk.c", r"nvmtl_dwit_mark\(c, 0x8000u", 1),                                   # and at every render pass end
-    ("nvmtl_vk.c", r"out->begin_id = \(uint32_t\)g_cmd_begun;", 1),
+    ("nvmtl_vk.c", r"out->begin_id = \(uint32_t\)\+\+g_cmd_begun;", 1),
     ("nvmtl_vk.c", r"nvmtl_dwit_last\(c\)", 1),                                        # the faulting dispatch singled out at loss
     ("nvmtl_vk.c", r"nvmtl_sl_write\(&g_sl, k, 2, nvmtl_heap_storage_dummy\(\), 0\)", 1),   # the prefill is recorded (the heap's storage dummy)
     ("NVMTLObjects.m", r"nvmtl_vk_image_parked\(img\)", 2),                            # both parks

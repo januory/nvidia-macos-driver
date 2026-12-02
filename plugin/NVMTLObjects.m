@@ -566,7 +566,30 @@ static int nvmtl_res1_on(void) {
 #define NVMTL_EPN 256
 static _Atomic uint64_t gRes2Epoch = 1, gRes2Drained;
 static _Atomic int gRes2EpLive[NVMTL_EPN];
-static uint64_t nvmtl_ep_enter(void) { const uint64_t e = atomic_load(&gRes2Epoch); atomic_fetch_add(&gRes2EpLive[e % NVMTL_EPN], 1); return e; }
+// Enter and drain are serialized: the drain boundary and the live counts must move together. A command buffer that
+// entered an epoch after nvmtl_ep_drain moved past it would not be seen by the reaper (which only compares the
+// texture's epoch with gRes2Drained) and its backing could be freed while it is still recording.
+static os_unfair_lock gRes2EpLock = OS_UNFAIR_LOCK_INIT;
+static void nvmtl_ep_enter(NVMTLCommandBuffer *cb)
+{
+    if (__atomic_load_n(&cb->_rep, __ATOMIC_ACQUIRE)) return;
+    os_unfair_lock_lock(&gRes2EpLock);
+    if (!__atomic_load_n(&cb->_rep, __ATOMIC_RELAXED)) {
+        uint64_t e = atomic_load(&gRes2Epoch);
+        if (e <= atomic_load(&gRes2Drained))
+            e = atomic_fetch_add(&gRes2Epoch, 1) + 1;   // open a new epoch after the previous one drained
+        atomic_fetch_add(&gRes2EpLive[e % NVMTL_EPN], 1);
+        __atomic_store_n(&cb->_rep, e, __ATOMIC_RELEASE);
+    }
+    os_unfair_lock_unlock(&gRes2EpLock);
+}
+static void nvmtl_cb_track_resources(NVMTLCommandBuffer *cb)
+{
+    if (!cb->_c.cb || cb->_c.dead || __atomic_load_n(&cb->_c.life_id, __ATOMIC_ACQUIRE)) return;
+    // Enter before an encoder can capture the old view of a migrating texture.
+    nvmtl_ep_enter(cb);
+    nvmtl_vk_cmd_track_resources(&cb->_c);
+}
 static _Atomic unsigned gGraveN;
 static void nvmtl_res2_cb_done(NVMTLCommandBuffer *cb) {
     const uint64_t e = __atomic_exchange_n(&cb->_rep, 0, __ATOMIC_ACQ_REL);
@@ -575,6 +598,7 @@ static void nvmtl_res2_cb_done(NVMTLCommandBuffer *cb) {
     if (atomic_load(&gGraveN) || atomic_load(&gRes2Scan)) nvmtl_res2_kick(0);
 }
 static void nvmtl_ep_drain(void) {
+    os_unfair_lock_lock(&gRes2EpLock);
     const uint64_t cur = atomic_load(&gRes2Epoch); uint64_t d = atomic_load(&gRes2Drained);
     // `d + 1 < cur` left the newest epoch forever undrained, and a pass that finds undrained textures
     // bumps the epoch again - so drained stayed exactly one behind, and every texture used in the
@@ -585,6 +609,7 @@ static void nvmtl_ep_drain(void) {
     // holds its residency references, which both the victim scan and nvmtl_vk_image_migrate check.
     while (d < cur && atomic_load(&gRes2EpLive[(d + 1) % NVMTL_EPN]) == 0) d++;
     atomic_store(&gRes2Drained, d);
+    os_unfair_lock_unlock(&gRes2EpLock);
 }
 static uint64_t nvmtl_ep_now(void) { return atomic_load(&gRes2Epoch); }
 static BOOL nvmtl_ep_room(void) { return atomic_load(&gRes2Epoch) + 2 - atomic_load(&gRes2Drained) < NVMTL_EPN; }
@@ -1305,6 +1330,14 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)addDebugMarker:(NSString *)m range:(NSRange)r {}
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
+static void nvmtl_buffer_deallocate_host(void *context, int deferred)
+{
+    dispatch_block_t deallocate = CFBridgingRelease(context);
+    // A deferred release can run on the submit worker or inside the scheduler. A client callback
+    // can submit or wait for new work, so run it off that worker.
+    if (deferred) dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), deallocate);
+    else deallocate();
+}
 - (void)dealloc {
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
@@ -1313,14 +1346,29 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     // the deallocator receives (NULL, 0) for an imported buffer.
     void *hostForDealloc = _hostPtr ?: (_shadow.imported ? _shadow.map : _b.map);
     const NSUInteger hostLength = (NSUInteger)(_hostLen ?: _b.size);
-    if (_hostDealloc) { _b.sync_free = 1; _shadow.sync_free = 1; }
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    nvk_buffer *hostImport = NULL;
+    if (_hostDealloc) {
+        // Managed NoCopy imports into the shadow, shared NoCopy imports into the GPU buffer.
+        if (_shadow.imported && _shadow.buf) hostImport = &_shadow;
+        else if (_b.imported && _b.buf) hostImport = &_b;
+    }
+    if (hostImport != &_b) nvmtl_vk_buffer_retire(&_b);
+    if (_shadow.buf && hostImport != &_shadow) nvmtl_vk_buffer_retire(&_shadow);
     if (_swc) { nvmtl_swc_free((nvmtl_swc *)_swc); free(_swc); _swc = NULL; }
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
-    if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(hostForDealloc, hostLength); } }
+    if (_hostDealloc) {
+        void (^d)(void *, NSUInteger) = _hostDealloc;
+        _hostDealloc = nil;
+        if (hostImport) {
+            dispatch_block_t deallocate = ^{ d(hostForDealloc, hostLength); };
+            nvmtl_vk_buffer_destroy_after(hostImport, nvmtl_buffer_deallocate_host, (__bridge_retained void *)deallocate);
+        } else {
+            d(hostForDealloc, hostLength);
+        }
+    }
+}
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); return _hostPtr ? _hostPtr : (_shadow.map ? _shadow.map : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -7977,6 +8025,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    nvmtl_cb_track_resources(self);
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
@@ -7991,6 +8040,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    nvmtl_cb_track_resources(self);
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
@@ -8196,6 +8246,7 @@ static void nvmtl_late_present(void) {
         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    nvmtl_cb_track_resources(self);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
@@ -8213,14 +8264,17 @@ static void nvmtl_late_present(void) {
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     if (!nvmtl_vk_sparse_textures_ok()) return nil;   // sparse mapping is the only thing this encoder does
+    nvmtl_cb_track_resources(self);
     NVMTLResourceStateCommandEncoder *e = [NVMTLResourceStateCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return [self resourceStateCommandEncoder]; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    nvmtl_cb_track_resources(self);
     nvmtl_g79_flush(self);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    nvmtl_cb_track_resources(self);
     nvmtl_g79_flush(self);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
@@ -8339,7 +8393,7 @@ static void nvmtl_late_present(void) {
     // member) or in its -dealloc - about 14 Macs from 1.15 to 2.0.1 (NotificationCenter, Music, mediaanalysisd, games).
     // The set itself takes a lock for every operation; only its creation was unguarded. The first-use checks now never fire.
     cb->_resources = [NVMTLResSet new];
-    if (nvmtl_vk_cmd_begin(&_q, &cb->_c)) {
+    if (nvmtl_vk_cmd_begin_idle(&_q, &cb->_c)) {
         // WindowServer asserts on this nil ("Failed to get a MTLCommandBuffer"); the cause is the "vk: command buffer
         // refused" line just above, and for a disabled backend the "disabling backend" line before it.
         nvlog("queue: command buffer begin FAILED in %s - the caller gets nil", getprogname());

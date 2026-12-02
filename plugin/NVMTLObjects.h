@@ -149,7 +149,7 @@ extern id gNVMTLMainDevice;
   NSUInteger _nextSubmit;
   id _reservation;
   NSCondition *_completionCondition;
-  dispatch_group_t _callbackGroup, _scheduledGroup;
+  dispatch_group_t _callbackGroup, _scheduledGroup, _aheadSubmission;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
   NSMutableArray *_signals;
   NSMutableArray *_waits;

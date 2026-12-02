@@ -4,11 +4,11 @@
 Compiles the production async reaper, buffer-grace, and nvmtl_vk_buffer_destroy_body straight from plugin/nvmtl_vk.c
 and plugin/nvmtl_vk.h, and checks:
   0. With no opt-in, an imported buffer is freed on the caller's thread after its fence.
-  1. An imported buffer freed while a submit is still in flight stays alive in g_bg until g_cmd_finished_seq catches up.
+  1. An imported buffer freed while a command buffer is still live stays in g_bg until the registry's low-water mark passes it.
   2. Once grace completes, an imported buffer with sync_free == 0 is destroyed on the serial background queue, not the
      caller's thread.
   3. An imported buffer with sync_free == 1 (_hostDealloc != nil in -[NVMTLBuffer dealloc]) is destroyed synchronously
-     before nvmtl_vk_buffer_destroy returns.
+     at retirement. The NoCopy callback follows vkFreeMemory both on immediate destruction and after grace.
   4. A non-imported mapped buffer (!imported && map != NULL) is never offloaded and runs pvkUnmapMemory synchronously.
   5. Flooding > NVMTL_IREAP_CAP buffers hits bounded backpressure (sync fallback) and leaves zero leaked bytes/handles."""
 import os
@@ -31,13 +31,15 @@ def check(name, ok, detail=''):
     fails += not ok
 
 
-dealloc_slice = objs_m[objs_m.index('void nvmtl_vk_buffer_retire(nvk_buffer *b);\n- (void)dealloc {'):]
+dealloc_slice = objs_m[objs_m.index('void nvmtl_vk_buffer_retire(nvk_buffer *b);'):]
 dealloc_slice = dealloc_slice[:dealloc_slice.index('- (MTLStorageMode)storageMode')]
-check('NVMTLBuffer -dealloc marks _b and _shadow sync_free before retire when _hostDealloc is set',
-      re.search(r'if \(_hostDealloc\)\s*\{\s*_b\.sync_free\s*=\s*1;\s*_shadow\.sync_free\s*=\s*1;\s*\}\s*\n\s*nvmtl_vk_buffer_retire',
-                dealloc_slice) is not None)
+check('NVMTLBuffer -dealloc attaches the callback to the caller-page import (shared buffer or managed shadow)',
+      all(arm in dealloc_slice for arm in ('_shadow.imported && _shadow.buf) hostImport = &_shadow;',
+                                          '_b.imported && _b.buf) hostImport = &_b;',
+                                          'nvmtl_vk_buffer_destroy_after(hostImport, nvmtl_buffer_deallocate_host')))
 
 nvk_buf_decl = vk_h[vk_h.index('typedef struct { void *buf;'):vk_h.index('} nvk_buffer;') + len('} nvk_buffer;')]
+release_fn = re.search(r'^typedef void \(\*nvmtl_buffer_release_fn\).*?;$', vk_h, re.M)[0]
 grace_decl = vk_c[vk_c.index('typedef struct nvmtl_bgrace'):vk_c.index('static void nvmtl_live_add(')]
 prod_start = vk_c.index('// Imported host-pointer async reaper:')
 prod_end = vk_c.index('\nstatic void nvmtl_bpark_put_now(nvk_buffer *b)\n{')
@@ -60,6 +62,7 @@ typedef void *VkDevice;
 typedef void *VkBuffer;
 typedef void *VkDeviceMemory;
 {nvk_buf_decl}
+{release_fn}
 
 enum {{ NVMTL_LV_DYING = 1, NVMTL_FX_POOLED = 1, NVMTL_FX_PLACED = 2, NVP_BUFDEL = 3 }};
 static VkDevice g_dev = (void *)0x1;
@@ -68,8 +71,15 @@ static _Atomic size_t g_alloc_bytes;
 static _Atomic uint64_t g_buf_made, g_buf_gone;
 static size_t g_bar1_bytes;
 static uint64_t g_bind_lost, g_bind_lost_bytes;
+/* Submit counters the reaper's backpressure gate reads (submits in flight); the harness runs the worker unthrottled. */
 static _Atomic uint64_t g_cmd_submitted;
 static uint64_t g_cmd_finished_seq;
+/* The grace horizon the production slice asks for: the highest command-buffer begin id issued, and the registry's
+   low-water mark. A single command buffer stands in for the live registry in these cases. */
+static _Atomic uint64_t g_cmd_begun;
+static uint64_t g_grace_drained_v;
+static uint64_t nvmtl_grace_horizon(void) {{ return atomic_load(&g_cmd_begun); }}
+static uint64_t nvmtl_grace_drained(void) {{ return __atomic_load_n(&g_grace_drained_v, __ATOMIC_ACQUIRE); }}
 
 static void nvlog(const char *fmt, ...) {{ (void)fmt; }}
 static uint64_t nvmtl_perf_now(void) {{ return 0; }}
@@ -134,6 +144,14 @@ static nvk_buffer make_buf(uintptr_t tag, size_t sz, int imported, int sync_free
     return b;
 }}
 
+struct callback_result {{ unsigned calls, freed; int deferred; }};
+static void note_callback(void *context, int deferred) {{
+    struct callback_result *result = context;
+    result->calls++;
+    result->freed = atomic_load(&g_free_mem_n);
+    result->deferred = deferred;
+}}
+
 int main(int argc, char **argv) {{
     const uint64_t main_tid = cur_tid();
     if (argc == 2 && !strcmp(argv[1], "large")) {{
@@ -146,28 +164,42 @@ int main(int argc, char **argv) {{
         return !(atomic_load(&g_ireap_freed) == 1 && atomic_load(&g_last_free_tid) != main_tid && g_alloc_bytes == 0);
     }}
     if (argc == 2 && !strcmp(argv[1], "sync")) {{
-        atomic_store(&g_cmd_submitted, 1);
+        atomic_store(&g_cmd_begun, 1);
+        __atomic_store_n(&g_grace_drained_v, 0, __ATOMIC_RELEASE);
         nvk_buffer imported = make_buf(1, 65536, 1, 0);
         nvmtl_vk_buffer_destroy(&imported);
         if (atomic_load(&g_free_mem_n) != 0 || g_bg.ncool != 1) return 1;
-        __atomic_store_n(&g_cmd_finished_seq, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_grace_drained_v, 1, __ATOMIC_RELEASE);
         nvmtl_buffer_grace_reap();
         return !(atomic_load(&g_free_mem_n) == 1 && atomic_load(&g_last_free_tid) == main_tid &&
                  atomic_load(&g_ireap_queued) == 0 && g_alloc_bytes == 0 && g_bg.ncool == 0);
+    }}
+    if (argc == 2 && !strcmp(argv[1], "deferred-callback")) {{
+        atomic_store(&g_cmd_begun, 1);
+        struct callback_result result = {{0}};
+        nvk_buffer imported = make_buf(1, 65536, 1, 0);
+        nvmtl_vk_buffer_destroy_after(&imported, note_callback, &result);
+        nvmtl_buffer_grace_reap();
+        if (result.calls || atomic_load(&g_free_mem_n) || g_bg.ncool != 1) return 1;
+        __atomic_store_n(&g_grace_drained_v, 1, __ATOMIC_RELEASE);
+        nvmtl_buffer_grace_reap();
+        nvmtl_buffer_grace_reap();
+        return !(result.calls == 1 && result.freed == 1 && result.deferred == 1 && g_bg.ncool == 0 &&
+                 atomic_load(&g_ireap_queued) == 0 && atomic_load(&g_last_free_tid) == main_tid && g_alloc_bytes == 0);
     }}
 
     const nvk_buffer surface_alias = {{ .buf = (void *)1, .mem = (void *)2, .imported = 1 }};
     if (nvmtl_imported_reap_enqueue(&surface_alias)) return 2;
 
-    /* 1. In-flight submit holds an imported buffer in g_bg until g_cmd_finished_seq catches up. */
-    atomic_store(&g_cmd_submitted, 5);
-    __atomic_store_n(&g_cmd_finished_seq, 4, __ATOMIC_RELEASE);
+    /* 1. A live command buffer holds an imported buffer in g_bg until the registry's low-water mark passes it. */
+    atomic_store(&g_cmd_begun, 5);
+    __atomic_store_n(&g_grace_drained_v, 4, __ATOMIC_RELEASE);
     nvk_buffer b1 = make_buf(1, 65536, 1, 0);
     nvmtl_vk_buffer_destroy(&b1);
     int held_in_grace = (atomic_load(&g_destroy_buf_n) == 0 && atomic_load(&g_free_mem_n) == 0 &&
                          atomic_load(&g_ireap_queued) == 0 && g_alloc_bytes == 65536);
 
-    __atomic_store_n(&g_cmd_finished_seq, 5, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_grace_drained_v, 5, __ATOMIC_RELEASE);
     nvmtl_imported_reap_poke();
     nvmtl_buffer_grace_reap();
     drain_reaper();
@@ -175,12 +207,14 @@ int main(int argc, char **argv) {{
                              atomic_load(&g_ireap_freed) == 1 && atomic_load(&g_last_free_tid) != main_tid &&
                              atomic_load(&g_unmap_n) == 0 && g_alloc_bytes == 0);
 
-    /* 2. sync_free == 1 (_hostDealloc != nil) destroys synchronously before returning. */
+    /* 2. An already-due import frees before invoking its callback on the caller's thread. */
     atomic_store(&g_sleep_us, 1000);
-    nvk_buffer b2 = make_buf(2, 32768, 1, 1);
-    nvmtl_vk_buffer_destroy(&b2);
+    struct callback_result result = {{0}};
+    nvk_buffer b2 = make_buf(2, 32768, 1, 0);
+    nvmtl_vk_buffer_destroy_after(&b2, note_callback, &result);
     int sync_dealloc_ok = (atomic_load(&g_free_mem_n) == 2 && atomic_load(&g_last_free_tid) == main_tid &&
-                           atomic_load(&g_ireap_queued) == 1 && g_alloc_bytes == 0);
+                           atomic_load(&g_ireap_queued) == 1 && g_alloc_bytes == 0 &&
+                           result.calls == 1 && result.freed == 2 && result.deferred == 0);
     atomic_store(&g_sleep_us, 0);
 
     /* 3. Non-imported mapped buffer runs pvkUnmapMemory + pvkFreeMemory synchronously on caller thread. */
@@ -251,6 +285,9 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-ireap-') as d:
         check('large mode keeps buffers below 16 MiB synchronous and reaps at the threshold',
               large.returncode == 0, large.stderr[-400:])
         env['NVMTL_SYNC_IMPORT_FREE'] = '0'
+        deferred = subprocess.run([str(exe), 'deferred-callback'], env=env, capture_output=True, text=True, timeout=30)
+        check('NoCopy callback waits for grace and runs once, after vkFreeMemory',
+              deferred.returncode == 0, deferred.stderr[-400:])
         out = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30)
         check('harness exited 0', out.returncode == 0, out.stderr[-400:])
         if out.returncode == 0:
@@ -258,7 +295,7 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-ireap-') as d:
             held, async_ok, sync_ok, non_imp, flood_ok, atexit_ok, freed, fallbacks = vals
             check('in-flight submit holds imported buffer in g_bg before any async reap', held == 1)
             check('grace-completed imported buffer (sync_free=0) frees on background worker without unmap', async_ok == 1)
-            check('sync_free=1 (_hostDealloc) frees synchronously before nvmtl_vk_buffer_destroy returns', sync_ok == 1)
+            check('an already-due import frees synchronously before invoking its NoCopy callback', sync_ok == 1)
             check('non-imported mapped buffer unmaps and frees synchronously on caller thread', non_imp == 1)
             check('200-buffer burst exercises bounded queue backpressure with 0 leaked bytes/handles',
                   flood_ok == 1, f'async_freed={freed}, sync_fallbacks={fallbacks}')

@@ -23,7 +23,7 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
-                 uint8_t sync_free; /* 1 when caller owns a _hostDealloc block: DMA unpin must finish synchronously */ } nvk_buffer;
+                 uint8_t sync_free; /* a NoCopy callback follows destruction: skip the background import reaper */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
 #include "nvmtl_page_life.h"
@@ -134,6 +134,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  nvmtl_fx_cb fx;   /* fault context: the last dispatches and the storage binds in force (nvmtl_fault_context.h) */
                  uint64_t fx_seq;  /* the queue-submit sequence number this command buffer was submitted with */
                  uint32_t begin_id; /* this command buffer's begin ordinal: what its per-dispatch witness words carry */
+                 uint64_t life_id;  /* resource recording order, registered from the first encoder until retirement */
                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
@@ -209,6 +210,8 @@ int  nvmtl_vk_depth_create(uint32_t w, uint32_t h, nvk_image *out);
 void nvmtl_vk_cmd_set_depth(nvk_cmdbuf *c, int test, int write, int compare);
 int  nvmtl_vk_queue_create(nvk_queue *out);
 int  nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out);
+int  nvmtl_vk_cmd_begin_idle(nvk_queue *q, nvk_cmdbuf *out);
+void nvmtl_vk_cmd_track_resources(nvk_cmdbuf *c);
 int  nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4]);
 int  nvmtl_vk_cmd_begin_render_ex(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load);
 int  nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve);
@@ -506,6 +509,8 @@ int nvmtl_vk_cmd_dlss_fg(nvk_cmdbuf *c, void **feature, const nvmtl_vk_dlss_fg_a
 int nvmtl_vk_cmd_blit_convert(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy,
                               nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
+typedef void (*nvmtl_buffer_release_fn)(void *context, int deferred);
+void nvmtl_vk_buffer_destroy_after(nvk_buffer *b, nvmtl_buffer_release_fn released, void *context);
 int nvmtl_vk_buffer_readback(nvk_buffer *b, size_t off, size_t len, void *dst);
 void nvmtl_vk_image_destroy(nvk_image *i);
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory

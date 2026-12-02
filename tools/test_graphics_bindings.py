@@ -13,7 +13,7 @@ def section(start, end):
 sets = section('static void nvmtl_bind_graphics_sets(', '\nvoid nvmtl_vk_cmd_bind_set(')
 pipeline = section('void nvmtl_vk_cmd_bind_pipeline(', '\nint nvmtl_vk_cmd_set_topology(')
 uniform_pick = section('static nvk_pipeline *nvmtl_uniform_cbuf_pick(', '\nstatic VkDescriptorType binding_type(')
-assert 'memset(out, 0, sizeof *out);' in section('int nvmtl_vk_cmd_begin(', '\nstatic pthread_mutex_t g_rpv_lock')
+assert 'memset(out, 0, sizeof *out);' in section('int nvmtl_vk_cmd_begin_idle(', '\nvoid nvmtl_vk_cmd_track_resources(')
 assert source.count('pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS,') == 1
 assert 'if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);' in source
 

@@ -125,6 +125,7 @@ static NVMTLTexture *nvmtl_dlss_tex(id<MTLTexture> t) { return [(id)t isKindOfCl
         _notedUnmapped = YES;
         if (_outputOffsetX || _outputOffsetY || _fence) nvlog("dlss: output offsets and the fence property are not mapped to NGX (ignored)");
     }
+    nvmtl_cb_track_resources(cb);
     nvmtl_vk_dlss_args a = {0};
     a.color = [color nvi]; a.color_view = [color nvview]; a.depth = [depth nvi]; a.depth_view = [depth nvview];
     a.motion = [motion nvi]; a.motion_view = [motion nvview]; a.output = [out nvi]; a.output_view = [out nvview];
@@ -274,6 +275,7 @@ static void nvmtl_rr_matrix(float out[16], simd_float4x4 m) {
         if (_denoiseStrengthMaskTexture || _transparencyOverlayTexture || _fence)
             nvlog("dlss: RR: the denoise strength mask, the transparency overlay and the fence are not mapped to NGX (ignored)");
     }
+    nvmtl_cb_track_resources(cb);
     nvmtl_vk_dlss_rr_args a = {0};
     a.color = [color nvi]; a.color_view = [color nvview]; a.depth = [depth nvi]; a.depth_view = [depth nvview];
     a.motion = [motion nvi]; a.motion_view = [motion nvview]; a.output = [out nvi]; a.output_view = [out nvview];
@@ -440,6 +442,7 @@ static void nvmtl_fg_copy(float out[16], simd_float4x4 m) { for (int c = 0; c < 
         _notedUnmapped = YES;
         if (_fence || _deltaTime > 0 || _uiTextureComposited) nvlog("dlss: FG: deltaTime, the fence and uiTextureComposited are not mapped to NGX (ignored)");
     }
+    nvmtl_cb_track_resources(cb);
     nvmtl_vk_dlss_fg_args a = {0};
     a.depth = [depth nvi]; a.depth_view = [depth nvview]; a.motion = [motion nvi]; a.motion_view = [motion nvview];
     a.output = [out nvi]; a.output_view = [out nvview];

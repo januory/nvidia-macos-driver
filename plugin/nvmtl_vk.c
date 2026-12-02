@@ -300,17 +300,23 @@ static nvmtl_lv_state g_lv; static pthread_mutex_t g_lv_lock = PTHREAD_MUTEX_INI
 static nvmtl_sl_state g_sl; static nvmtl_im_state g_im; static nvmtl_vw_state g_vw; static pthread_mutex_t g_sl_lock = PTHREAD_MUTEX_INITIALIZER;
 int nvmtl_resid_describe_slot(uint32_t slot, char *out, size_t cap);   /* NVMTLEmbedded.m: the live texture object holding a slot */
 void nvmtl_heaps_dump(FILE *f, void (*emit)(void *, const char *));   /* NVMTLObjects.m: every live app heap at device loss */
-// Buffer grace: a destroyed buffer keeps its VkBuffer (and so its GPU address) until the queue has completed every
-// submit that was in flight when the app freed it. vkDestroyBuffer releases the address at once, and NVK does not
-// wait for the GPU, so a per-frame buffer freed while a submit still stored through it was a page-table fault
-// attributed to whatever ran next. Same shape as the image grace and the page lifetime. NVMTL_BUFFER_GRACE=0 turns it off.
-typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; } nvmtl_bgrace;
+// Buffer grace: a destroyed buffer keeps its VkBuffer (and so its GPU address) until every command buffer that could
+// read it has retired, including ones that had begun encoding but were still unsubmitted at the app's free.
+// vkDestroyBuffer releases the address at once, and NVK does not wait for the GPU, so a per-frame buffer freed while
+// a launched submit still stored through it was a page-table fault attributed to whatever ran next. Same shape as the
+// image grace. NVMTL_BUFFER_GRACE=0 turns it off.
+typedef struct nvmtl_bgrace {
+    nvk_buffer b;
+    nvmtl_pl_node life;
+    nvmtl_buffer_release_fn released;
+    void *context;
+} nvmtl_bgrace;
 static nvmtl_pl_state g_bg; static pthread_mutex_t g_bg_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nvmtl_buffer_grace_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_BUFFER_GRACE"); on = !(e && e[0] == '0');
-        nvlog("vk: freed buffers keep their GPU address until the submits in flight at their death complete (NVMTL_BUFFER_GRACE=%d)", on); }
+        nvlog("vk: freed buffers keep their GPU address until the submits in flight at their death and the command buffers already begun complete (NVMTL_BUFFER_GRACE=%d)", on); }
     return on;
 }
 static void nvmtl_live_add(nvk_buffer *b, uint32_t kind);
@@ -342,15 +348,68 @@ static pthread_mutex_t g_grace_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_grace_img *g_grace_head, *g_grace_tail; static uint64_t g_grace_n, g_grace_reaped, g_cmd_finished_seq;
 static void nvmtl_vk_image_destroy_now(nvk_image *i);
 static void nvmtl_dlss_views_drop(VkImage img);   // DLSS Super Resolution section, near the end
-/* The lifetime horizon and all changes to its counts share g_grace_lock.
-   Diagnostic readers may read the atomic counts without that lock. Queue sequence
-   allocation additionally remains inside the queue submission critical section. */
-static uint64_t nvmtl_life_begin(void)
+/* Live command-buffer registry: a Metal command buffer joins before its first encoder can capture a resource.
+   Internal command buffers join as soon as they begin. An idle Metal command buffer may live indefinitely,
+   so count it for diagnostics but keep it out of the release watermark until it starts recording resources.
+   A free is stamped with the highest id issued so far and retires once the registry's low-water mark reaches
+   that id. A count of submits would free too early if a newer buffer completes before an older recorder submits. */
+static _Atomic uint64_t g_life_last;
+static uint64_t *g_life_ids; static unsigned g_life_n, g_life_cap;
+/* Begin ids a failed growth could not store. This table is fixed, so a failure cannot cascade; growth is retried on
+   every begin and the open range closes on the first success. While a range has live ids it holds the release mark
+   below its lowest id exactly as the array would, and once its last command buffer retires the range stops
+   constraining the mark - so a transient allocation failure delays release but never disables it. A range remembers
+   its span, not which ids are still live, so a range keeps the mark below lo until all of its ids have retired: a
+   little more conservative than the array, and the only state that costs nothing when growth fails. */
+typedef struct { uint64_t lo, hi; unsigned live; } nvmtl_life_lost;
+static nvmtl_life_lost g_life_lost[8]; static unsigned g_life_lost_n; static int g_life_lost_open;
+static void nvmtl_life_begin(uint64_t *life_id)
 {
+    if (__atomic_load_n(life_id, __ATOMIC_ACQUIRE)) return;
+    int noted = 0; unsigned lost_live = 0; uint64_t lost_lo = 0, lost_hi = 0;
     pthread_mutex_lock(&g_grace_lock);
-    uint64_t id = ++g_cmd_begun;
+    if (__atomic_load_n(life_id, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&g_grace_lock);
+        return;
+    }
+    const uint64_t id = ++g_life_last;
+    if (g_life_n == g_life_cap) {
+        const unsigned cap = g_life_cap ? g_life_cap * 2 : 64;
+        uint64_t *ids = cap > g_life_cap ? realloc(g_life_ids, (size_t)cap * sizeof *ids) : NULL;
+        if (ids) { g_life_ids = ids; g_life_cap = cap; }
+    }
+    if (g_life_n < g_life_cap) {
+        g_life_ids[g_life_n++] = id;
+        g_life_lost_open = 0;   // growth recovered: every later begin is tracked in the array again
+    } else {
+        nvmtl_life_lost *r;
+        if (g_life_lost_open && g_life_lost_n) r = &g_life_lost[g_life_lost_n - 1];
+        else if (g_life_lost_n < sizeof g_life_lost / sizeof g_life_lost[0]) {
+            r = &g_life_lost[g_life_lost_n++]; r->lo = id; r->live = 0; g_life_lost_open = 1; noted = 1;
+        } else {
+            // The table is full only after eight separate growth failures. Keep the last range open over the new ids;
+            // an id that was tracked inside the extended span is found in the array first, so its retirement is not
+            // counted twice.
+            r = &g_life_lost[g_life_lost_n - 1]; g_life_lost_open = 1;
+        }
+        r->hi = id; r->live++; lost_live = r->live; lost_lo = r->lo; lost_hi = r->hi;
+    }
+    const unsigned stored_cap = g_life_cap;
+    __atomic_store_n(life_id, id, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_grace_lock);
-    return id;
+    if (noted || (lost_live && (lost_live & 0xFFF) == 0))
+        nvlog("vk: grace registry: cannot grow past %u stored begin ids - command buffers %llu..%llu hold the release mark until they retire; growth is retried on the next begin",
+              stored_cap, (unsigned long long)lost_lo, (unsigned long long)lost_hi);
+}
+static void nvmtl_life_untrack(uint64_t id)
+{
+    if (!id) return;
+    pthread_mutex_lock(&g_grace_lock);
+    for (unsigned i = 0; i < g_life_n; i++)
+        if (g_life_ids[i] == id) { g_life_ids[i] = g_life_ids[--g_life_n]; pthread_mutex_unlock(&g_grace_lock); return; }
+    for (unsigned i = 0; i < g_life_lost_n; i++)
+        if (g_life_lost[i].live && id >= g_life_lost[i].lo && id <= g_life_lost[i].hi) { g_life_lost[i].live--; break; }
+    pthread_mutex_unlock(&g_grace_lock);
 }
 static void nvmtl_life_abandon(void)
 {
@@ -364,24 +423,49 @@ static uint64_t nvmtl_life_submit(void)
     return id;
 }
 
-// The submit a dead resource must outlive: every submit in flight at its death AND every command buffer already begun
-// but not yet submitted - a command buffer records the handle, is committed after the app released the resource, and
-// only then reads the slot. Pending command buffers submit after the ones in flight, so the bound is the count begun
-// less the abandoned ones; a bound too high only holds the release a little longer.
-static uint64_t nvmtl_grace_seq_locked(void)
+// The horizon a dead resource must outlive: the highest registry id issued before the free.
+static uint64_t nvmtl_grace_horizon(void)
 {
-    const uint64_t pending = g_cmd_begun > g_cmd_submitted + g_cmd_abandoned ? g_cmd_begun - g_cmd_submitted - g_cmd_abandoned : 0;
-    return g_cmd_submitted + pending;
+    return atomic_load(&g_life_last);
+}
+// The highest begin id all of whose command buffers have retired: the low-water mark of the live registry minus
+// one, or the highest id issued when none is live. A dead resource stamped with a lower or equal id has outlived
+// every command buffer that could name it. Taken under g_grace_lock, which also covers nvmtl_life_begin's append.
+// The mark with g_grace_lock already held, for the image grace list (which shares that lock) and for callers that
+// enqueue under a queue lock and must read the mark after they hold it: a mark read before the enqueue can be stale
+// by the time the entry is visible, and a retirement that scanned the list in between would never see it.
+static uint64_t nvmtl_grace_drained_locked(void)
+{
+    uint64_t lo = 0;   // 0 = nothing is live
+    for (unsigned i = 0; i < g_life_n; i++) if (!lo || g_life_ids[i] < lo) lo = g_life_ids[i];
+    for (unsigned i = 0; i < g_life_lost_n; i++)
+        if (g_life_lost[i].live && (!lo || g_life_lost[i].lo < lo)) lo = g_life_lost[i].lo;
+    return lo ? lo - 1 : nvmtl_grace_horizon();
+}
+static uint64_t nvmtl_grace_drained(void)
+{
+    pthread_mutex_lock(&g_grace_lock);
+    const uint64_t d = nvmtl_grace_drained_locked();
+    pthread_mutex_unlock(&g_grace_lock);
+    return d;
 }
 static void nvmtl_vk_texel_view_destroy_now(void *alias, void *view);
 static void nvmtl_image_grace_reap(void)
 {
     nvmtl_grace_img *due = NULL, **tail = &due; uint64_t n = 0;
     pthread_mutex_lock(&g_grace_lock);
-    while (g_grace_head && g_grace_head->seq <= g_cmd_finished_seq) {
-        nvmtl_grace_img *e = g_grace_head; g_grace_head = e->next; if (!g_grace_head) g_grace_tail = NULL;
-        e->next = NULL; *tail = e; tail = &e->next; g_grace_n--; g_grace_reaped++; n++;
+    const uint64_t drained = nvmtl_grace_drained_locked();
+    // The list is unordered: each entry reads the horizon before it takes this lock, so a thread that started earlier
+    // can append after one that started later. Walk the whole list - stopping at the first entry that is not due yet
+    // would leave a due entry behind it held until the blocking entry is due as well.
+    nvmtl_grace_img **pp = &g_grace_head, *last = NULL;
+    while (*pp) {
+        nvmtl_grace_img *e = *pp;
+        if (e->seq <= drained) {
+            *pp = e->next; e->next = NULL; *tail = e; tail = &e->next; g_grace_n--; g_grace_reaped++; n++;
+        } else { last = e; pp = &e->next; }
     }
+    g_grace_tail = last;
     pthread_mutex_unlock(&g_grace_lock);
     while (due) { nvmtl_grace_img *e = due; due = e->next;
                   if (e->bufview || e->alias) nvmtl_vk_texel_view_destroy_now(e->alias, e->bufview);
@@ -2573,7 +2657,8 @@ static void nvmtl_vk_image_census(void)
               (unsigned long long)(nvmtl_vk_vram_bytes() >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(used >> 20), m ? "measured" : "estimated",
               nvmtl_tex_objs_live(), nvmtl_tex_objs_released()); }
 }
-static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what, int evict)
+static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem,
+                                       const char *what, int evict, VkImage dedicated)
 {
     *sysmem = 0;
     int mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -2581,6 +2666,23 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)mt };
     uint64_t bud = 0, used = 0, freev = 0; int measured = 0;
     int gate = nvmtl_vk_vram_wall(mr->size, &freev, &bud, &used, &measured, evict);
+    if (dedicated && !gate && measured && !(g_memp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+        // NVK pins compressed attachments to VRAM and rounds them to 2 MiB.
+        // Vulkan still requires allocationSize to match the image requirement.
+        const uint64_t align = 2ull << 20;
+        const uint64_t charged = (mr->size + align - 1) & ~(align - 1);
+        if (charged <= nvmtl_remaining_bytes(freev, nvmtl_vk_headroom_eff(bud, measured))) {
+            VkMemoryDedicatedAllocateInfo image = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                     NULL, dedicated, VK_NULL_HANDLE };
+            VkMemoryAllocateInfo compressed = mai;
+            compressed.pNext = &image;
+            const VkResult result = pvkAllocateMemory(g_dev, &compressed, NULL, mem);
+            if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                if (result == VK_SUCCESS) nvmtl_vk_budget_charge(charged);
+                return result;
+            }
+        }
+    }
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!gate) r = nvmtl_vk_alloc_local_mem(&mai, mem);
     else nvlog("vk: soft VRAM gate: %llu MB free on the card, this %s image wants %llu MB + %llu MB headroom -> SYSTEM MEMORY (heapUsage %llu of budget %llu MB, %s)",
@@ -2617,16 +2719,15 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
                   (unsigned long long)g_spilled); }
         else nvlog("vk: %s image: VRAM full and no system-memory type takes it (bits 0x%x) -> %d", what, mr->memoryTypeBits, r);
     }
+    if (r == VK_SUCCESS && !*sysmem) nvmtl_vk_budget_charge(mr->size);
     return r;
 }
-static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what, int evict)
+static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem,
+                                           const char *what, int evict, VkImage dedicated)
 {
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what, evict);
-    if (result == VK_SUCCESS) {
-        *out = memory;
-        if (!*sysmem) nvmtl_vk_budget_charge(mr->size);
-    }
+    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what, evict, dedicated);
+    if (result == VK_SUCCESS) *out = memory;
     return result;
 }
 static void nvmtl_failed_image(nvk_image *image)
@@ -2694,7 +2795,7 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample", 1), "vkAllocateMemory(ms)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample", 1, VK_NULL_HANDLE), "vkAllocateMemory(ms)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
@@ -2812,14 +2913,20 @@ int nvmtl_vk_image_create_ms_storage(uint32_t w, uint32_t h, uint32_t vkfmt, uin
     t_ms_storage = 0;
     return r;
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
-int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int compress, nvk_image *out);
+static int nvmtl_vk_image_create_typed_options(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                                              uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers,
+                                              int compress, nvk_image *out)
 {
     nvk_image pending = {0};
-    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
+    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, compress, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
+}
+int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+{
+    return nvmtl_vk_image_create_typed_options(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, 0, out);
 }
 // The a8 flag of a pixel format selects a fixed swizzle of its view: 1 = A8Unorm (alpha in the red lane), 2 = Apple's private
 // ARGB8 format 84 (Apple's GL asks for it for GL_BGRA + GL_UNSIGNED_INT_8_8_8_8 uploads: bytes A,R,G,B, stored as RGBA8,
@@ -2830,7 +2937,7 @@ static VkComponentMapping nvmtl_a8_mapping(int a8)
     if (a8 == 2) return (VkComponentMapping){ VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R };
     return (VkComponentMapping){ 0, 0, 0, 0 };
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int compress, nvk_image *out)
 {
     if (!layers || (mtl_type < 2 && h != 1) || mtl_type == 4 || mtl_type > 7
         || ((mtl_type == 0 || mtl_type == 2) && layers != 1) || (mtl_type == 5 && layers != 6) || (mtl_type == 6 && layers % 6)) {
@@ -2856,12 +2963,22 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     if (viewStorage && nvmtl_storage_view_add((VkImage)out->img, ici.usage | (nvmtl_fbfetch_on() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0))) {
         pvkDestroyImage(g_dev, (VkImage)out->img, NULL); out->img = NULL; return -1;
     }
-    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+    VkMemoryRequirements mr;
+    VkImage dedicated = VK_NULL_HANDLE;
+    if (compress && mips == 1 && !viewStorage && (mtl_type != 7 || storage) && nvmtl_vk_vendor() == 0x10de
+        && pvkGetImageMemoryRequirements2) {
+        VkMemoryDedicatedRequirements choice = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, NULL, 0, 0 };
+        VkMemoryRequirements2 req = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &choice, {0} };
+        VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, out->img };
+        pvkGetImageMemoryRequirements2(g_dev, &info, &req);
+        mr = req.memoryRequirements;
+        if (choice.prefersDedicatedAllocation && mr.size >= (2ull << 20)) dedicated = out->img;
+    } else pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
     if (image_pool_bind(out)) {
         // Let ordinary textures exert pressure when they are used. A new image could be a
         // temporary or never used, and allocating one should not evict the active working set.
         const int evict = out->vfl || a8 == 2;
-        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour", evict), "vkAllocateMemory(image)");
+        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour", evict, dedicated), "vkAllocateMemory(image)");
         out->alloc = mr.size;
         VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     }
@@ -3137,6 +3254,20 @@ static const nvmtl_slot *nvmtl_slot_checked(const nvmtl_slot *sl, uint32_t which
     }
     return NULL;
 }
+enum { NVMTL_COMPUTE_SET_CACHE = 4, NVMTL_COMPUTE_SET_BINDINGS = 12 };
+static uint64_t g_compute_set_view_epoch;
+typedef struct { void *handle; size_t offset; uint64_t kind; } nvmtl_compute_set_binding;
+typedef struct {
+    uint64_t mask[4], texel[4];
+    uint64_t storage_count;
+    nvmtl_compute_set_binding bindings[NVMTL_COMPUTE_SET_BINDINGS];
+} nvmtl_compute_set_key;
+typedef struct {
+    nvmtl_compute_set_key key;
+    VkDescriptorSet set;
+    void *address_page;
+    unsigned index;
+} nvmtl_compute_set_cache;
 #define NVMTL_EMB_KEYMAX 480
 static int nvmtl_dirty_only_on(void)
 {
@@ -3153,6 +3284,9 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
                  uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+                 nvmtl_compute_set_cache compute_sets[NVMTL_COMPUTE_SET_CACHE];
+                 unsigned compute_set_next;
+                 uint64_t compute_set_view_epoch;
                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP];
@@ -3813,7 +3947,11 @@ static void nvmtl_bl_forget(const void *view)
 }
 static PFN_vkDestroyImageView g_bl_real_destroy_view;
 static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a)
-{ nvmtl_bl_forget((const void *)v); g_bl_real_destroy_view(d, v, a); }
+{
+    if (v) __atomic_fetch_add(&g_compute_set_view_epoch, 1, __ATOMIC_RELEASE);
+    nvmtl_bl_forget((const void *)v);
+    g_bl_real_destroy_view(d, v, a);
+}
 void nvmtl_bl_hook_destroy(void) { if (!g_bl_real_destroy_view && pvkDestroyImageView) { g_bl_real_destroy_view = pvkDestroyImageView; pvkDestroyImageView = nvmtl_bl_destroy_view; } }
 static void nvmtl_vk_bindless_drop_now(uint32_t slot);
 // A texture's heap slot is dropped when the texture object dies. With the image grace on, the image itself outlives
@@ -3829,9 +3967,11 @@ void nvmtl_vk_bindless_drop(uint32_t slot)
     if (nvmtl_image_grace_on()) {
         nvmtl_slot_drop *d = calloc(1, sizeof *d);
         if (d) {
-            d->slot = slot; nvmtl_pl_stamp(&d->life, g_cmd_submitted);
-            pthread_mutex_lock(&g_sd_lock); nvmtl_pl_made(&g_sd);
-            const int now = nvmtl_pl_release(&g_sd, &d->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
+            d->slot = slot; nvmtl_pl_stamp(&d->life, nvmtl_grace_horizon());
+            pthread_mutex_lock(&g_sd_lock);
+            const uint64_t drained = nvmtl_grace_drained();   // under the enqueue lock: see nvmtl_vk_buffer_destroy
+            nvmtl_pl_made(&g_sd);
+            const int now = nvmtl_pl_release(&g_sd, &d->life, drained, 0);
             pthread_mutex_unlock(&g_sd_lock);
             if (now) { nvmtl_vk_bindless_drop_now(slot); free(d); }
             return;
@@ -3842,7 +3982,10 @@ void nvmtl_vk_bindless_drop(uint32_t slot)
 static void nvmtl_slot_drop_reap(void)
 {
     nvmtl_pl_node *due; unsigned n;
-    pthread_mutex_lock(&g_sd_lock); n = nvmtl_pl_reap(&g_sd, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due); pthread_mutex_unlock(&g_sd_lock);
+    pthread_mutex_lock(&g_sd_lock);
+    const uint64_t drained = nvmtl_grace_drained();   // under the enqueue lock: see nvmtl_vk_buffer_destroy
+    n = nvmtl_pl_reap(&g_sd, drained, &due);
+    pthread_mutex_unlock(&g_sd_lock);
     while (due) { nvmtl_pl_node *e = due; due = e->cool; nvmtl_slot_drop *d = (nvmtl_slot_drop *)((char *)e - offsetof(nvmtl_slot_drop, life)); nvmtl_vk_bindless_drop_now(d->slot); free(d); }
     if (n && (g_sd.reaped & 0xFFF) < n) nvlog("vk: heap slots dropped after their submits completed: %llu so far, %llu waiting", (unsigned long long)g_sd.reaped, (unsigned long long)g_sd.ncool);
 }
@@ -4499,6 +4642,54 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     pvkUpdateDescriptorSets(g_dev, nw, w, ncp, cp);
     return set;
 }
+// A serial compute pass can return to a prior texture or buffer binding pattern.
+// The command buffer already owns the immutable sets until retirement. Record
+// only small patterns and keep the address table's dynamic offset out of the key.
+static int nvmtl_compute_set_key_init(nvmtl_compute_set_key *key, const nvmtl_bindtable *t, uint32_t hi,
+                                      const uint64_t mask[4], const uint64_t texel[4])
+{
+    if (hi > NVMTL_COMPUTE_SET_BINDINGS) return 0;
+    memset(key, 0, sizeof *key);
+    memcpy(key->mask, mask, sizeof key->mask);
+    memcpy(key->texel, texel, sizeof key->texel);
+    key->storage_count = hi;
+    unsigned n = 0;
+    for (unsigned word = 0; word < 4; word++) {
+        for (uint64_t bits = mask[word]; bits; bits &= bits - 1) {
+            const unsigned binding = word * 64 + (unsigned)__builtin_ctzll(bits);
+            if (binding >= NVMTL_ADDRESS_BINDING) break;
+            if (n == NVMTL_COMPUTE_SET_BINDINGS - hi) return 0;
+            const nvmtl_slot *slot = &t->s[0][binding];
+            key->bindings[n++] = (nvmtl_compute_set_binding){ slot->h, slot->off, slot->kind };
+        }
+    }
+    for (uint32_t j = 0; j < hi; j++) {
+        const nvmtl_slot *slot = &t->s[0][NVMTL_STEX_BASE + j];
+        key->bindings[n++] = (nvmtl_compute_set_binding){ slot->h, slot->off, slot->kind };
+    }
+    return 1;
+}
+static VkDescriptorSet nvmtl_compute_set_take(nvk_cmdbuf *c, const nvmtl_bindtable *t,
+                                             const nvmtl_compute_set_key *key, unsigned *index)
+{
+    const int table = NVMTL_E78_HAS(key->mask, NVMTL_ADDRESS_BINDING);
+    const nvmtl_address_page *page = c->address_pages;
+    if (table && (!page || c->address_count % NVMTL_TABLES_PER_PAGE == 0)) return VK_NULL_HANDLE;
+    void *address = table ? page->buffer.buf : NULL;
+    for (unsigned slot = 0; slot < NVMTL_COMPUTE_SET_CACHE; slot++) {
+        const nvmtl_compute_set_cache *entry = &t->compute_sets[slot];
+        if (!entry->set || entry->address_page != address || entry->index >= c->nsets ||
+            (VkDescriptorSet)c->sets[entry->index].set != entry->set || memcmp(&entry->key, key, sizeof *key))
+            continue;
+        VkDescriptorBufferInfo ai;
+        if (table && (nvmtl_address_snapshot(c, 0, &ai) || (void *)ai.buffer != address)) return VK_NULL_HANDLE;
+        c->dyn_out[0] = table ? (uint32_t)ai.offset : 0;
+        c->tab_out[0] = address;
+        *index = entry->index;
+        return entry->set;
+    }
+    return VK_NULL_HANDLE;
+}
 static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const nvk_pipeline *p)
 {
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
@@ -4528,6 +4719,14 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     if (!t || !nvmtl_enc78_on(NVMTL_E78_H3))
         return nvmtl_snapshot_set_md(c, which, p->stex_hi[which], p->gmask_ok ? p->gmask[which] : NULL,
             p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform);
+    if (!which && (p->mod || t->compute_set_next)) {
+        const uint64_t epoch = __atomic_load_n(&g_compute_set_view_epoch, __ATOMIC_ACQUIRE);
+        if (t->compute_set_view_epoch != epoch) {
+            memset(t->compute_sets, 0, sizeof t->compute_sets);
+            t->last[0] = VK_NULL_HANDLE;
+            t->compute_set_view_epoch = epoch;
+        }
+    }
     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     // The masks without the framebuffer-fetch set when they exist; otherwise the masks that count it, which are a
     // superset and so always safe. Falling straight to "all" would write every descriptor on every draw of a pipeline
@@ -4555,16 +4754,15 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
             nvmtl_enc78_count(E78C_SETREUSE, 1); return t->last[which];
         }
     }
-    // Only buffer slots changed (Apple's GL rebinds its uniform bytes for every draw). A pipeline that reaches every
-    // buffer through the address table (no buffer binding in its mask) still has all its descriptors in the last set;
-    // what changed is the table. On the same table page that is a new dynamic offset, not a new set.
+    // Inline constants can change the address table while directly bound buffers stay unchanged.
+    // Check every direct descriptor in the saved set because later pipelines can reuse its superset.
     const int was = sametb && t->last[which] && t->dirty[which] && t->last_idx[which] < c->nsets
                     && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
-    if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && !(pm[0] & 0xffffffffull)
+    if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && !(t->lastw[which][0] & t->chg[which][0])
         && !(t->chg[which][0] >> 32) && !t->chg[which][1] && !t->chg[which][2] && !t->chg[which][3]) {
         int covered = 1;
         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
-        const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
+        const int table = NVMTL_E78_HAS(t->lastw[which], NVMTL_ADDRESS_BINDING);
         const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
         const int samePage = !table || (t->lasttab[which] && page && (c->address_count % NVMTL_TABLES_PER_PAGE) != 0
                                         && (void *)page->buffer.buf == t->lasttab[which]);
@@ -4590,9 +4788,23 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
     }
-    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform);
-    if (!s) return s;
-    t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
+    nvmtl_compute_set_key key;
+    const int cacheable = !which && !live && p->mod && !uniform && !c->icb_slot &&
+        (!NVMTL_E78_HAS(m, NVMTL_ADDRESS_BINDING) || nvmtl_table_ubo()) && nvmtl_compute_set_key_init(&key, t, hi, m, tb);
+    unsigned index;
+    VkDescriptorSet s = cacheable ? nvmtl_compute_set_take(c, t, &key, &index) : VK_NULL_HANDLE;
+    if (s) nvmtl_enc78_count(E78C_SETREUSE, 1);
+    else {
+        s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform);
+        if (!s) return s;
+        index = c->nsets - 1;
+        if (cacheable) {
+            nvmtl_compute_set_cache *entry = &t->compute_sets[t->compute_set_next++ % NVMTL_COMPUTE_SET_CACHE];
+            *entry = (nvmtl_compute_set_cache){ key, s, c->tab_out[which], index };
+        }
+        nvmtl_enc78_count(E78C_SETNEW, 1);
+    }
+    t->last[which] = s; t->last_idx[which] = index; t->last_hi[which] = hi; t->dirty[which] = 0;
     memcpy(t->lasttb[which], tb, sizeof notb);
     t->lastgl[which] = p->gl_uniform_layout;
     t->lastubuf[which] = uniform ? uniform->buffer : VK_NULL_HANDLE;
@@ -4600,7 +4812,6 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];
     memset(t->chg[which], 0, sizeof t->chg[which]);
     memcpy(t->lastw[which], m, sizeof m);
-    nvmtl_enc78_count(E78C_SETNEW, 1);
     return s;
 }
 
@@ -5141,7 +5352,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
     out->usage = (uint32_t)ici.usage;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth", 1), "vkAllocateMemory(depth)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth", 1, VK_NULL_HANDLE), "vkAllocateMemory(depth)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE
@@ -7425,7 +7636,7 @@ static int nvmtl_cmd_refused(nvmtl_refusal why, int vkresult)
     }
     return -1;
 }
-int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
+int nvmtl_vk_cmd_begin_idle(nvk_queue *q, nvk_cmdbuf *out)
 {
     (void)q;
     if (nvmtl_vk_init()) {
@@ -7460,10 +7671,22 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
             pvkCmdWriteTimestamp(out->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timing, 0);
         }
     }
-    out->begin_id = (uint32_t)nvmtl_life_begin();
+    out->begin_id = (uint32_t)++g_cmd_begun;
     t_fx_cb = out->cb; t_fx_ord = 0;
     nvmtl_perf_note(NVP_BEGIN, b0, 0);
     return 0;
+}
+
+void nvmtl_vk_cmd_track_resources(nvk_cmdbuf *c)
+{
+    if (c->cb && !c->dead) nvmtl_life_begin(&c->life_id);
+}
+
+int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
+{
+    const int result = nvmtl_vk_cmd_begin_idle(q, out);
+    if (!result) nvmtl_vk_cmd_track_resources(out);
+    return result;
 }
 
 static pthread_mutex_t g_rpv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -8354,8 +8577,25 @@ void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
 }
 
+// The completion path reaps before it retires this command buffer, so at that point this begin id still pins the
+// registry's low-water mark. Once the id is gone, run the reapers again: a resource freed while this command buffer
+// was recording is released even if the app submits nothing else. Retirement can nest (the counter reset command
+// buffer); the outermost one does the work.
+static void nvmtl_grace_retire_kick(void)
+{
+    static __thread int in_kick;
+    if (in_kick) return;
+    in_kick = 1;
+    nvmtl_image_grace_reap();
+    nvmtl_buffer_grace_reap();
+    nvmtl_slot_drop_reap();
+    in_kick = 0;
+}
 static void nvmtl_cmd_retire(nvk_cmdbuf *c)
 {
+    // The command buffer no longer exists: every dead resource stamped at or below an earlier begin id can now be
+    // released once the registry's low-water mark passes it. Untracked even if retirement happens before a submit.
+    nvmtl_life_untrack(c->life_id); c->life_id = 0;
     nvmtl_fcopy_release(c);
     nvmtl_counter_retire(c);
     nvmtl_vk_cmd_retire_occlusion(c);
@@ -8408,6 +8648,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
         if (keep >= 0 && !(keep > 0 && nvmtl_keep_pool_push((VkCommandPool)c->pool))) pvkDestroyCommandPool(g_dev, (VkCommandPool)c->pool, NULL);
         c->cb = NULL; c->pool = NULL;
     }
+    nvmtl_grace_retire_kick();
 }
 
 int nvmtl_vk_cmd_abandon(nvk_cmdbuf *c)
@@ -8424,6 +8665,13 @@ void (*nvmtl_pre_submit_hook)(void);
 void (*nvmtl_pre_release_hook)(void *);
 typedef struct { nvk_cmdbuf cb; unsigned begun, n, fills, copies, nhold; unsigned long long bytes; void *hold[4]; } nvmtl_prologue;
 static __thread nvmtl_prologue *g_pre_cur;
+// One submit (the async image upload, whose completion is deliberately deferred to the image's upload token) must not
+// carry a prologue: the prologue references arbitrary managed buffers, and nothing would retire it before the token
+// is consumed, so its begin id would pin resource grace for as long as the texture is sampled. It must not drain the
+// pending zero-fill/upload set outside the submission lock either: the drain hands those buffers to its own submits,
+// and another thread could submit work that reads them before that copy is queued. The whole presubmit hook is
+// skipped; the next normal submit flushes the set under the lock, before the work that depends on it.
+static __thread int t_pre_skip;
 static _Atomic unsigned long long g_pre_subs, g_pre_copies, g_pre_fills, g_pre_bytes, g_pre_fail;
 static int nvmtl_prologue_on(void)
 {
@@ -8540,8 +8788,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
         pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->timing_pool, 1);
     else c->timing.clock.valid = 0;
     pt[0] = nvmtl_perf_now();
-    const int pro = nvmtl_prologue_on();
-    if (!pro && nvmtl_pre_submit_hook) { const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0; }
+    const int pro = !t_pre_skip && nvmtl_prologue_on();
+    if (!pro && !t_pre_skip && nvmtl_pre_submit_hook) { const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0; }
     const uint64_t sA = nvmtl_perf_now();
     const uint32_t wseq = nvmtl_keep_on() ? nvmtl_wit_record(c) : 0;
     VkResult result = pvkEndCommandBuffer(c->cb);
@@ -8866,44 +9114,74 @@ static int nvmtl_imported_reap_enqueue(const nvk_buffer *b)
 }
 
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
+static void nvmtl_bpark_put_now(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
-void nvmtl_vk_buffer_destroy(nvk_buffer *b)
+static void nvmtl_buffer_grace_finish(nvmtl_bgrace *g, int deferred)
+{
+    const int was_reaping = t_grace_reaping;
+    t_grace_reaping = 1;
+    if (g->life.reuse) nvmtl_bpark_put_now(&g->b);
+    else nvmtl_vk_buffer_destroy_body(&g->b);
+    t_grace_reaping = was_reaping;
+    // The lost-device path deliberately leaves the import alive.
+    if (g->released && !g->b.buf) g->released(g->context, deferred);
+    free(g);
+}
+
+void nvmtl_vk_buffer_destroy_after(nvk_buffer *b, nvmtl_buffer_release_fn released, void *context)
 {
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b ? b->size : 0;
+    if (b && released) b->sync_free = 1;
     if (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on()) {
         nvmtl_bgrace *g = calloc(1, sizeof *g);
         if (g) {
             nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
             nvmtl_live_relabel(b, NVMTL_LV_DYING);
             g->b = *b; memset(b, 0, sizeof *b);
-            nvmtl_pl_stamp(&g->life, g_cmd_submitted);
-            pthread_mutex_lock(&g_bg_lock); nvmtl_pl_made(&g_bg);
-            const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
+            g->released = released;
+            g->context = context;
+            nvmtl_pl_stamp(&g->life, nvmtl_grace_horizon());
+            pthread_mutex_lock(&g_bg_lock);
+            // The mark is read under the lock this list is reaped under: a mark read before the enqueue could already
+            // be stale, and the retirement that advanced it would have scanned the list before this entry was in it.
+            const uint64_t drained = nvmtl_grace_drained();
+            nvmtl_pl_made(&g_bg);
+            const int now = nvmtl_pl_release(&g_bg, &g->life, drained, 0);
             pthread_mutex_unlock(&g_bg_lock);
-            if (now) { t_grace_reaping = 1; nvmtl_vk_buffer_destroy_body(&g->b); t_grace_reaping = 0; free(g); }
+            if (now) nvmtl_buffer_grace_finish(g, 0);
             nvmtl_perf_note(NVP_BUFDEL, t0, n);
+            return;
+        }
+        // Allocation failed with a possible reader. Keep the import and its client pages alive.
+        if (released && nvmtl_grace_horizon() > nvmtl_grace_drained()) {
+            nvlog("vk: NoCopy buffer retirement allocation failed, retaining the live import");
             return;
         }
     }
     nvmtl_vk_buffer_destroy_body(b);
+    if (released && (!b || !b->buf)) released(context, 0);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
 }
-static void nvmtl_bpark_put_now(nvk_buffer *b);
-// Graced buffers whose last possible reader has completed are parked or destroyed now (called where the completed sequence advances).
+
+void nvmtl_vk_buffer_destroy(nvk_buffer *b)
+{
+    nvmtl_vk_buffer_destroy_after(b, NULL, NULL);
+}
+
+// Graced buffers whose last possible reader has retired are parked or destroyed now.
 static void nvmtl_buffer_grace_reap(void)
 {
     nvmtl_pl_node *due; unsigned n;
-    pthread_mutex_lock(&g_bg_lock); n = nvmtl_pl_reap(&g_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due); pthread_mutex_unlock(&g_bg_lock);
-    t_grace_reaping = 1;
+    pthread_mutex_lock(&g_bg_lock);
+    const uint64_t drained = nvmtl_grace_drained();   // under the enqueue lock: see nvmtl_vk_buffer_destroy
+    n = nvmtl_pl_reap(&g_bg, drained, &due);
+    pthread_mutex_unlock(&g_bg_lock);
     while (due) {
         nvmtl_pl_node *e = due; due = e->cool;
         nvmtl_bgrace *g = (nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life));
-        if (e->reuse) nvmtl_bpark_put_now(&g->b);
-        else nvmtl_vk_buffer_destroy_body(&g->b);
-        free(g);
+        nvmtl_buffer_grace_finish(g, 1);
     }
-    t_grace_reaping = 0;
     if (n && (g_bg.reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
                                             (unsigned long long)g_bg.reaped, (unsigned long long)g_bg.ncool);
 }
@@ -8967,16 +9245,17 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b->size;
     if (nvmtl_buffer_grace_on()) {
-        const uint64_t sub = atomic_load(&g_cmd_submitted);
-        if (sub > __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE)) {
+        const uint64_t sub = nvmtl_grace_horizon();
+        if (sub > nvmtl_grace_drained()) {   // cheap admission; the mark that decides is read under g_bg_lock below
             nvmtl_bgrace *g = calloc(1, sizeof *g);
             if (!g) { nvmtl_vk_buffer_destroy(b); return; }
             nvmtl_live_relabel(b, NVMTL_LV_DYING);
             g->b = *b; memset(b, 0, sizeof *b);
             nvmtl_pl_stamp(&g->life, sub);
             pthread_mutex_lock(&g_bg_lock);
+            const uint64_t drained = nvmtl_grace_drained();
             nvmtl_pl_made(&g_bg);
-            const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 1);
+            const int now = nvmtl_pl_release(&g_bg, &g->life, drained, 1);
             pthread_mutex_unlock(&g_bg_lock);
             if (now) { nvmtl_bpark_put_now(&g->b); free(g); }
             nvmtl_perf_note(NVP_BUFDEL, t0, n);
@@ -8999,9 +9278,10 @@ void nvmtl_vk_image_destroy(nvk_image *i)
     if (nvmtl_image_grace_on()) {
         nvmtl_grace_img *e = calloc(1, sizeof *e);
         if (e) {
+            e->seq = nvmtl_grace_horizon();   // every command buffer that can still name it (in flight, submitted or recording)
             e->img = *i; memset(i, 0, sizeof *i);
             pthread_mutex_lock(&g_grace_lock);
-            e->seq = nvmtl_grace_seq_locked();   // the last submit that can still read it (in flight or begun)
+            if (e->seq <= nvmtl_grace_drained_locked()) { pthread_mutex_unlock(&g_grace_lock); nvmtl_vk_image_destroy_now(&e->img); free(e); return; }
             if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
             g_grace_tail = e; g_grace_n++;
             pthread_mutex_unlock(&g_grace_lock);
@@ -9766,17 +10046,18 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
     const size_t bytes = (size_t)cols * rows * bpp;
-    // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
-    // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
+    // A placement or buffer alias can share bytes with a pending managed upload or zero fill. Keep
+    // the normal presubmit ordering there. Pool reservations own their range until image destruction.
+    const int exclusive_backing = !img->sparse && (!img->placed || img->pool);
     nvmtl_up_state upst = { img->up_token };
     uint64_t finish_first = 0;
-    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async, &finish_first);
+    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async,
+                                                        exclusive_backing, &finish_first);
+    if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
     if (mode == NVMTL_UP_SUBMIT_ASYNC) {
-        // a prior async upload to THIS image must land before we overwrite the texture or its staging
-        if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
         au = (nvmtl_asyncup *)calloc(1, sizeof *au);
         if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
     }
@@ -9797,8 +10078,23 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        t_pre_skip = 1;   // this submission carries only the upload command buffer, and the token owns its wait
+        const int srec = nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async");
+        t_pre_skip = 0;
+        if (srec) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        // The token, not the begin-id registry, keeps this upload's readers alive: it holds the staging buffer and
+        // every consumer (readback, re-upload, migrate, destroy) finishes it before touching the image, while the copy
+        // itself is long done. Left registered, its id would pin every buffer, image and slot release below the
+        // watermark for as long as the texture keeps being sampled without a readback or re-upload - and with the
+        // image grace on, destroying the texture would wait for the very retirement the grace entry is blocking.
+        nvmtl_life_untrack(c->life_id); c->life_id = 0;
+        // Hand the image its token before doing anything else: from here the submission is protected by the token, and
+        // the kick below can take a while (it may finish another image's token). The token owns `au` from now on, so
+        // nothing below may touch c again.
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
+        // That untrack may be the one that lets an already-queued buffer, image or slot go, and this upload retires
+        // nothing else until its token is consumed: run the reaps here instead of waiting for another command buffer.
+        nvmtl_grace_retire_kick();
         return 0;
     }
     return nvmtl_vk_submit_wait(c);
@@ -10309,9 +10605,10 @@ void nvmtl_vk_image_view_destroy(void *view)
     if (nvmtl_image_grace_on()) {
         nvmtl_grace_img *e = calloc(1, sizeof *e);
         if (e) {
+            e->seq = nvmtl_grace_horizon();
             e->img.view = view;   // img NULL: a view-only entry, nvmtl_vk_image_destroy_now destroys the view alone
             pthread_mutex_lock(&g_grace_lock);
-            e->seq = nvmtl_grace_seq_locked();
+            if (e->seq <= nvmtl_grace_drained_locked()) { pthread_mutex_unlock(&g_grace_lock); nvmtl_vk_image_destroy_now(&e->img); free(e); return; }
             if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
             g_grace_tail = e; g_grace_n++;
             pthread_mutex_unlock(&g_grace_lock);
@@ -10358,9 +10655,10 @@ void nvmtl_vk_texel_view_destroy(void *alias, void *view)
     if (g_state == 1 && nvmtl_image_grace_on()) {
         nvmtl_grace_img *e = calloc(1, sizeof *e);
         if (e) {
+            e->seq = nvmtl_grace_horizon();
             e->bufview = view; e->alias = alias;
             pthread_mutex_lock(&g_grace_lock);
-            e->seq = nvmtl_grace_seq_locked();
+            if (e->seq <= nvmtl_grace_drained_locked()) { pthread_mutex_unlock(&g_grace_lock); nvmtl_vk_texel_view_destroy_now(e->alias, e->bufview); free(e); return; }
             if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
             g_grace_tail = e; g_grace_n++;
             pthread_mutex_unlock(&g_grace_lock);

@@ -1571,6 +1571,18 @@ static int nvmtl_vk_initialize(void)
     g_occlusion_precise = supported.occlusionQueryPrecise == VK_TRUE;
     enabled.samplerAnisotropy = supported.samplerAnisotropy;
     enabled.imageCubeArray = supported.imageCubeArray;   // texturecube_array storage writes / sampled cube arrays (ImageCubeArray, SampledCubeArray)
+    // A Metal texture's format lives in the bound resource, not in the shader's type, so the translator
+    // declares every storage image with ImageFormat::Unknown and OpCapability StorageImageWriteWithoutFormat
+    // / ReadWithoutFormat (translator/src/native/owned_cfg.rs). Vulkan requires the matching device features
+    // to be ENABLED for a formatless storage image; none of the three ever was, so every storage write in
+    // every app ran outside what was asked for. UE's volumetric fog writes a 160x90x128 RGBA16F texture3d
+    // this way and its channel died with Xid 13 (graphics engine exception, no page fault).
+    enabled.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
+    enabled.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
+    enabled.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats;
+    nvlog("vk: formatless storage images: write %d, read %d, extended formats %d (the translator emits Unknown for every storage image)",
+          (int)enabled.shaderStorageImageWriteWithoutFormat, (int)enabled.shaderStorageImageReadWithoutFormat,
+          (int)enabled.shaderStorageImageExtendedFormats);
     // Metal apps read past buffer ends and Apple GPUs tolerate it; on NVK an unchecked load off the end of a
     // mapping is an MMU FAULT_PTE that kills the channel (WoW at the login screen). Bounds-checked buffer and
     // vertex-fetch access turns those reads into zeros instead.
@@ -2749,7 +2761,8 @@ static void nvmtl_vk_image_census(void)
               (unsigned long long)(nvmtl_vk_vram_bytes() >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(used >> 20), m ? "measured" : "estimated",
               nvmtl_tex_objs_live(), nvmtl_tex_objs_released()); }
 }
-static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what, int evict)
+static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem,
+                                       const char *what, int evict, VkImage dedicated)
 {
     *sysmem = 0;
     int mt = memtype(mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -2757,6 +2770,23 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)mt };
     uint64_t bud = 0, used = 0, freev = 0; int measured = 0;
     int gate = nvmtl_vk_vram_wall(mr->size, &freev, &bud, &used, &measured, evict);
+    if (dedicated && !gate && measured && !(g_memp.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+        // NVK pins compressed attachments to VRAM and rounds them to 2 MiB.
+        // Vulkan still requires allocationSize to match the image requirement.
+        const uint64_t align = 2ull << 20;
+        const uint64_t charged = (mr->size + align - 1) & ~(align - 1);
+        if (charged <= nvmtl_remaining_bytes(freev, nvmtl_vk_headroom_eff(bud, measured))) {
+            VkMemoryDedicatedAllocateInfo image = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                     NULL, dedicated, VK_NULL_HANDLE };
+            VkMemoryAllocateInfo compressed = mai;
+            compressed.pNext = &image;
+            const VkResult result = pvkAllocateMemory(g_dev, &compressed, NULL, mem);
+            if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                if (result == VK_SUCCESS) nvmtl_vk_budget_charge(charged);
+                return result;
+            }
+        }
+    }
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!gate) r = nvmtl_vk_alloc_local_mem(&mai, mem);
     else nvlog("vk: soft VRAM gate: %llu MB free on the card, this %s image wants %llu MB + %llu MB headroom -> SYSTEM MEMORY (heapUsage %llu of budget %llu MB, %s)",
@@ -2793,16 +2823,15 @@ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDevic
                   (unsigned long long)g_spilled); }
         else nvlog("vk: %s image: VRAM full and no system-memory type takes it (bits 0x%x) -> %d", what, mr->memoryTypeBits, r);
     }
+    if (r == VK_SUCCESS && !*sysmem) nvmtl_vk_budget_charge(mr->size);
     return r;
 }
-static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem, const char *what, int evict)
+static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, void **out, uint32_t *sysmem,
+                                           const char *what, int evict, VkImage dedicated)
 {
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what, evict);
-    if (result == VK_SUCCESS) {
-        *out = memory;
-        if (!*sysmem) nvmtl_vk_budget_charge(mr->size);
-    }
+    VkResult result = nvmtl_vk_alloc_image_mem(mr, &memory, sysmem, what, evict, dedicated);
+    if (result == VK_SUCCESS) *out = memory;
     return result;
 }
 static void nvmtl_failed_image(nvk_image *image)
@@ -2870,7 +2899,7 @@ static int nvmtl_vk_image_create_ms_lifetime_body(uint32_t w, uint32_t h, uint32
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(ms)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample", 1), "vkAllocateMemory(ms)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "multisample", 1, VK_NULL_HANDLE), "vkAllocateMemory(ms)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(ms)");
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, (VkFormat)vkfmt,
@@ -2988,14 +3017,20 @@ int nvmtl_vk_image_create_ms_storage(uint32_t w, uint32_t h, uint32_t vkfmt, uin
     t_ms_storage = 0;
     return r;
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
-int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int compress, nvk_image *out);
+static int nvmtl_vk_image_create_typed_options(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                                              uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers,
+                                              int compress, nvk_image *out)
 {
     nvk_image pending = {0};
-    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
+    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, compress, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
+}
+int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+{
+    return nvmtl_vk_image_create_typed_options(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, 0, out);
 }
 // The a8 flag of a pixel format selects a fixed swizzle of its view: 1 = A8Unorm (alpha in the red lane), 2 = Apple's private
 // ARGB8 format 84 (Apple's GL asks for it for GL_BGRA + GL_UNSIGNED_INT_8_8_8_8 uploads: bytes A,R,G,B, stored as RGBA8,
@@ -3006,7 +3041,7 @@ static VkComponentMapping nvmtl_a8_mapping(int a8)
     if (a8 == 2) return (VkComponentMapping){ VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R };
     return (VkComponentMapping){ 0, 0, 0, 0 };
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int compress, nvk_image *out)
 {
     if (!layers || (mtl_type < 2 && h != 1) || mtl_type == 4 || mtl_type > 7
         || ((mtl_type == 0 || mtl_type == 2) && layers != 1) || (mtl_type == 5 && layers != 6) || (mtl_type == 6 && layers % 6)) {
@@ -3029,12 +3064,22 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     if (viewStorage) ici.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     nvmtl_vk_image_mutable(&ici, out);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
-    VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+    VkMemoryRequirements mr;
+    VkImage dedicated = VK_NULL_HANDLE;
+    if (compress && mips == 1 && !viewStorage && (mtl_type != 7 || storage) && nvmtl_vk_vendor() == 0x10de
+        && pvkGetImageMemoryRequirements2) {
+        VkMemoryDedicatedRequirements choice = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, NULL, 0, 0 };
+        VkMemoryRequirements2 req = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &choice, {0} };
+        VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, out->img };
+        pvkGetImageMemoryRequirements2(g_dev, &info, &req);
+        mr = req.memoryRequirements;
+        if (choice.prefersDedicatedAllocation && mr.size >= (2ull << 20)) dedicated = out->img;
+    } else pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
     if (image_pool_bind(out)) {
         // Let ordinary textures exert pressure when they are used. A new image could be a
         // temporary or never used, and allocating one should not evict the active working set.
         const int evict = out->vfl || a8 == 2;
-        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour", evict), "vkAllocateMemory(image)");
+        VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "colour", evict, dedicated), "vkAllocateMemory(image)");
         out->alloc = mr.size;
         VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory");
     }
@@ -5319,7 +5364,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(depth)");
     out->usage = (uint32_t)ici.usage;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth", 1), "vkAllocateMemory(depth)");
+    VKCK(nvmtl_alloc_opaque_image_mem(&mr, &out->mem, &out->sysmem, "depth", 1, VK_NULL_HANDLE), "vkAllocateMemory(depth)");
     out->alloc = mr.size;
     VKCK(pvkBindImageMemory(g_dev, out->img, out->mem, 0), "vkBindImageMemory(depth)");
     VkImageViewType vt = out->mtl_type == 3 || out->mtl_type == 8 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : out->mtl_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE

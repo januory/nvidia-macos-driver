@@ -7853,11 +7853,20 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {}
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
     if (nvmtl_y422_blit_refused(src, "blit copyFromTexture") || nvmtl_y422_blit_refused(dst, "blit copyFromTexture")) return;
-    NVMTLTexture *s = (NVMTLTexture *)src;
-    if (!s) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
-    [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(s.width, s.height, s.textureType == MTLTextureType3D ? s.depth : 1) toTexture:dst
-         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
+    if (!s || !d) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
+    // Metal's whole-texture copy covers every mip level of every array slice; copy the same subresources.
+    const NSUInteger levels = MIN(s.mipmapLevelCount, d.mipmapLevelCount);
+    const NSUInteger slices = MIN(nvmtl_texture_slice_count(s), nvmtl_texture_slice_count(d));
+    for (NSUInteger l = 0; l < levels; l++) {
+        const NSUInteger w = MAX((NSUInteger)1, s.width >> l);
+        const NSUInteger h = MAX((NSUInteger)1, s.height >> l);
+        const NSUInteger dp = s.textureType == MTLTextureType3D ? MAX((NSUInteger)1, s.depth >> l) : 1;
+        for (NSUInteger k = 0; k < slices; k++) {
+            [self copyFromTexture:s sourceSlice:k sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(w, h, dp) toTexture:d destinationSlice:k destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+    }
 }
 // copyFromBuffer:toTexture: into a 4:2:2 texture: a compute pass decodes the packed rows into a scratch RGBA8 buffer, which the
 // ordinary copy then moves into the texture. Whole-width rows of level 0 only (a pair's chroma reaches its neighbours).

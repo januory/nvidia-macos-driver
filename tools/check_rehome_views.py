@@ -8,7 +8,7 @@ the bindless slot, and nothing else. Views the texture made for itself stay boun
   _ownView           a typed or ranged view made at creation
   _sampledDepthView  the depth-only view of a combined depth/stencil image
 After a move, sampling such a texture reads freed memory through the stale view, and the slot rewrite drops the
-swizzle. So each eligibility test must refuse a texture that holds any of them.
+swizzle. So each eligibility test must refuse a texture that holds any of them, or has a live child view.
 
     python3 tools/check_rehome_views.py                     # exit 1 when a test lets one through
     python3 tools/check_rehome_views.py <NVMTLObjects.m>    # over another copy (the source before this check must fail)
@@ -25,9 +25,17 @@ for fn in TESTS:
     if not m:
         print(f"FAIL  {fn}: not found in {path} - the check cannot run"); fails += 1; continue
     body = m.group(1)
+    # Registration can happen with a live child. The move itself must require
+    # both the registration predicate and a zero live-view count.
+    if re.search(r"return\s+nvmtl_res2_candidate\(t\)\s*&&", body):
+        candidate = re.search(r"static BOOL nvmtl_res2_candidate\(NVMTLTexture \*t\) \{(.*?)\n\}", src, re.S)
+        if candidate:
+            body += candidate.group(1)
     missing = [v for v in VIEWS if not re.search(r"!\s*t->" + v + r"\b", body)]
+    if "!__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE)" not in m.group(1):
+        missing.append("_nviews")
     ok = not missing
     fails += not ok
     print(("ok  " if ok else "FAIL") + f"  {fn} refuses a texture holding its own view"
-          + (f" (lets through: {', '.join(missing)})" if missing else f" ({len(VIEWS)} of {len(VIEWS)})"))
+          + (f" (lets through: {', '.join(missing)})" if missing else " and live children"))
 print(f"{fails} failed"); sys.exit(1 if fails else 0)

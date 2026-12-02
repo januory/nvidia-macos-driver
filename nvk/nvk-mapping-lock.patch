@@ -1,0 +1,66 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -73,4 +73,5 @@
+ struct nvkmd_nvrm_dev {
+    struct nvkmd_dev base;
++   simple_mtx_t mappings_mutex;
+    struct hash_table *mappings;
+    /* b73 ONE graphics non-stall event per device (patch_evdev.py): engine-wide in RM, so per-channel events only
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+@@ -37,4 +37,5 @@
+    simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
+
++   simple_mtx_init(&dev->mappings_mutex, mtx_plain);
+    dev->mappings = _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+    if (dev->mappings == NULL) {
+@@ -85,4 +86,5 @@
+    if (dev->mappings != NULL)
+       _mesa_hash_table_destroy(dev->mappings, NULL);
++   simple_mtx_destroy(&dev->mappings_mutex);
+
+    if (dev->hEvent != 0) {   /* b73 device event */
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -464,6 +464,10 @@
+    }
+
+-   if (_mesa_hash_table_insert(dev->mappings, mapping->address, mapping) == NULL) {
+-   	nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
++   /* Map and unmap of different allocations share the device table. */
++   simple_mtx_lock(&dev->mappings_mutex);
++   const bool inserted = _mesa_hash_table_insert(dev->mappings, mapping->address, mapping) != NULL;
++   simple_mtx_unlock(&dev->mappings_mutex);
++   if (!inserted) {
++      nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+       free(mapping);
+       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -489,10 +493,16 @@
+       return;   /* b72 host-pointer import: the caller's pages were never mapped by us */
+
++   /* Detach while the address still belongs to this mapping. RM can
++    * immediately reuse it on another thread once the unmap starts. */
++   simple_mtx_lock(&dev->mappings_mutex);
+    struct hash_entry *ent = _mesa_hash_table_search(dev->mappings, map);
+-   if (ent == NULL) {
++   NvRmApiMapping *mapping = ent ? ent->data : NULL;
++   if (ent)
++      _mesa_hash_table_remove(dev->mappings, ent);
++   simple_mtx_unlock(&dev->mappings_mutex);
++   if (!mapping) {
+       fprintf(stderr, "[!] ent == NULL\n");
+       return;
+    }
+-   NvRmApiMapping *mapping = ent->data;
+
+    NV_STATUS nvRes = nvRmApiUnmapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mapping);
+@@ -501,9 +511,4 @@
+    }
+
+-   /* Drop the table's reference before freeing: a later lookup of the same
+-    * address would otherwise return this freed mapping and free it again,
+-    * corrupting the heap when device creation fails and tears the mappings
+-    * down (every process that enumerates Metal devices then aborts in malloc). */
+-   _mesa_hash_table_remove(dev->mappings, ent);
+    free(mapping);
+ }

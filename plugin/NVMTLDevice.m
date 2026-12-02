@@ -3152,9 +3152,11 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     uint64_t three_q = ws / 4 * 3;
     if (!ws) { static int saidws; if (!saidws++) nvlog("maxBufferLength: working set UNKNOWN - answering NVK's maxStorageBufferRange alone"); three_q = range; }
     uint64_t v = range < three_q ? range : three_q;
-    static int said;
-    if (!said++) nvlog("maxBufferLength -> %llu MB (NVK maxStorageBufferRange %llu MB, 3/4 of working set %llu MB)",
-                       (unsigned long long)(v >> 20), (unsigned long long)(range >> 20), (unsigned long long)(three_q >> 20));
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nvlog("maxBufferLength -> %llu MB (NVK maxStorageBufferRange %llu MB, 3/4 of working set %llu MB)",
+              (unsigned long long)(v >> 20), (unsigned long long)(range >> 20), (unsigned long long)(three_q >> 20));
+    });
     return (NSUInteger)v;
 }
 

@@ -15,8 +15,7 @@ def func(src, head):
     i = src.find(head)
     return src[i:src.index('\n}\n', i)] if i >= 0 else ''
 
-begin = func(vk, 'int nvmtl_vk_cmd_begin(nvk_cmdbuf *q')
-begin = func(vk, 'int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)')
+begin = func(vk, 'int nvmtl_vk_cmd_begin_idle(nvk_queue *q, nvk_cmdbuf *out)')
 check('a command buffer made after the device was lost is returned, not refused',
       'g_lost_after_up' in begin and 'out->dead = 1' in begin and begin.index('g_lost_after_up') < begin.index('out->dead = 1') < begin.index('const uint64_t b0'))
 check('a command buffer made when Vulkan never started is still refused', 'NVMTL_REFUSE_BACKEND_DOWN' in begin)

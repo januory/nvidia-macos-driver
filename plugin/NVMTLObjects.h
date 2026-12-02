@@ -61,6 +61,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   NSUInteger _usage;
   NVMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
 }
+@property (nonatomic, readonly, strong) NVMTLTexture *parentTexture;
+@property (nonatomic, readonly, strong) NVMTLBuffer *buffer;
 - (nvk_image *)nvi;
 - (void *)nvview;
 - (void *)nvsampleview;
@@ -149,7 +151,7 @@ extern id gNVMTLMainDevice;
   NSUInteger _nextSubmit;
   id _reservation;
   NSCondition *_completionCondition;
-  dispatch_group_t _callbackGroup, _scheduledGroup;
+  dispatch_group_t _callbackGroup, _scheduledGroup, _aheadSubmission;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
   NSMutableArray *_signals;
   NSMutableArray *_waits;

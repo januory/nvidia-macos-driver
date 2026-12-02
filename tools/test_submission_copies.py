@@ -3,10 +3,12 @@
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-events = (root / 'plugin/NVMTLEventSync.m').read_text()
+event_source = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'plugin/NVMTLEventSync.m'
+events = event_source.read_text()
 start = events.index('static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(')
 prepare_start = events.index('static void nvmtl_prepare_submission_copies(', start)
 helper = events[start:prepare_start]
@@ -123,7 +125,7 @@ typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLSubmissionPart : NSObject { @public
     Commands commands; NSSet *resources; NSArray *surfaces, *scratch, *signals;
     id waitEvent, signalEvent; uint64_t value;
-    BOOL waitFolded, aheadEmpty, claimed; int aheadFailed; unsigned encoders;
+    BOOL waitFolded, aheadEmpty, claimed, submittingAhead; int submissionError; unsigned encoders;
     nvmtl_inflight *inflight;
     NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies;
 } @end
@@ -141,7 +143,9 @@ typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLCommandBuffer : NSObject { @public
     BOOL _executionDone, _committed, _commitMarking, _partsRetiring; NSError *_cbError;
     NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart;
+    dispatch_group_t _aheadSubmission;
 }
+- (BOOL)nvmtlHasPriorQueueWork;
 - (BOOL)nvmtlSubmitAhead;
 - (BOOL)nvmtlAdvancePart;
 - (void)nvmtlMarkScheduled;
@@ -149,17 +153,19 @@ typedef struct { int unused; } nvmtl_inflight;
 - (void)nvmtlFinishExecution:(NSError *)error;
 @end
 static _Atomic unsigned long long gsub_inflight, gsub_peak, gsub_ahead, gEvFold, gEvFoldEmpty, gSkipEmpty;
-static NSMutableArray *nvmtl_quarantined_parts;
-static unsigned begins, waits, finishes, scheduled;
+static unsigned begins, waits, finishes, scheduled, priorChecks;
 static int submitResult; static BOOL allocationFails;
+static dispatch_semaphore_t submitEntered, resumeSubmit;
 static unsigned char *testGPU; static unsigned char expectedPixel, writtenPixel;
 static int nvmtl_gsub_cap(void) { return 8; }
-static BOOL nvmtl_evfold_on(void) { return NO; }
+static BOOL foldEmptyParts;
+static unsigned foldPromises;
+static BOOL nvmtl_evfold_on(void) { return foldEmptyParts; }
 static uint64_t nvmtl_evfold_promised(id event) { return 0; }
 static void nvmtl_evfold_census(void *counter, const char *message) {}
-static void nvmtl_evfold_promise_part(id part) {}
+static void nvmtl_evfold_promise_part(id part) { (void)part; foldPromises++; }
 static void nvmtl_gsub_census(void) {}
-static BOOL nvmtl_skip_empty_on(void) { return NO; }
+static BOOL nvmtl_skip_empty_on(void) { return foldEmptyParts; }
 static void nvmtl_vk_cmd_abandon(Commands *cmd) { cmd->cb=NULL; }
 static nvmtl_inflight *nvmtl_vk_inflight_new(void) { return allocationFails ? NULL : calloc(1,sizeof(nvmtl_inflight)); }
 static void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
@@ -167,13 +173,22 @@ static void fakeGPU(void) {
     assert(testGPU[0]==expectedPixel); // Submission must see the latest CPU bytes.
     if (!submitResult) memset(testGPU,writtenPixel,16);
 }
-static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { begins++; fakeGPU(); return submitResult; }
+static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) {
+    begins++;
+    if (submitEntered) {
+        dispatch_semaphore_signal(submitEntered);
+        assert(!dispatch_semaphore_wait(resumeSubmit, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+    }
+    fakeGPU();
+    return submitResult;
+}
 static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return submitResult; }
 // the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands
 static int nvmtl_vk_submit_finish(nvmtl_inflight *f) { (void)f; waits++; if (!submitResult) memset(testGPU,writtenPixel,16); return submitResult; }
 static BOOL nvmtl_gsub_ahead_on(void) { return NO; }
 static void nvmtl_ahead_kick(void) {}
+static void nvmtl_wake_pump(BOOL requestAhead) { assert(!requestAhead); }
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     finishes++; nvmtl_vk_inflight_free(part->inflight); part->inflight=NULL;
     atomic_fetch_sub(&gsub_inflight,1); return submitResult;
@@ -186,9 +201,10 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 @end
 /*WS*/
 @implementation NVMTLCommandBuffer
+- (BOOL)nvmtlHasPriorQueueWork { priorChecks++; return NO; }
 - (void)nvmtlMarkScheduled { scheduled++; }
 - (void)nvmtlCollectDeviceTiming:(Commands *)commands {}
-- (void)nvmtlFinishExecution:(NSError *)error { _cbError=error; _executionDone=YES; nvmtl_ws_mark_ready(self); }
+- (void)nvmtlFinishExecution:(NSError *)error { _partsRetiring=YES; _cbError=error; _executionDone=YES; nvmtl_ws_mark_ready(self); }
 """
 submission_checks = r"""
 @end
@@ -268,8 +284,75 @@ int main(void) { @autoreleasepool {
         assert(![marking nvmtlSubmitAhead] && begins==before && !p->inflight);
         marking->_partsRetiring=NO;
         assert([marking nvmtlSubmitAhead] && begins==before+1 && p->inflight);
+        const unsigned checked=priorChecks;
+        assert([marking nvmtlSubmitAhead] && priorChecks==checked && begins==before+1);
         assert([marking nvmtlAdvancePart] && marking->_executionDone && !marking->_cbError);
     }
+    // An ahead QueueSubmit can stall. Other committers must still take the class
+    // lock, and the execution worker must leave the claimed part for its producer.
+    {
+        TestEvent *completion=[TestEvent new]; completion->cpu=cpu; completion->expected=cpu[0];
+        NVMTLCommandBuffer *submitting=makeCommand(nil,completion);
+        NVMTLSubmissionPart *p=submitting->_parts.firstObject;
+        submitEntered=dispatch_semaphore_create(0);
+        resumeSubmit=dispatch_semaphore_create(0);
+        dispatch_semaphore_t unlocked=dispatch_semaphore_create(0), submitted=dispatch_semaphore_create(0);
+        dispatch_queue_t workers=dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        const unsigned before=begins, promisesBefore=foldPromises, finishesBefore=finishes;
+        dispatch_async(workers, ^{
+            @autoreleasepool { assert([submitting nvmtlSubmitAhead]); }
+            dispatch_semaphore_signal(submitted);
+        });
+        assert(!dispatch_semaphore_wait(submitEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+        dispatch_async(workers, ^{
+            @synchronized ([NVMTLCommandBuffer class]) { dispatch_semaphore_signal(unlocked); }
+        });
+        long lockBlocked=dispatch_semaphore_wait(unlocked, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        if (!lockBlocked) {
+            assert(p->submittingAhead && !p->inflight && foldPromises==promisesBefore);
+            assert(dispatch_group_wait(submitting->_aheadSubmission, DISPATCH_TIME_NOW));
+            assert(![submitting nvmtlAdvancePart] && begins==before+1 && !completion->signals);
+        }
+        dispatch_semaphore_signal(resumeSubmit);
+        assert(!dispatch_semaphore_wait(submitted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)));
+        submitEntered=nil; resumeSubmit=nil;
+        assert(!lockBlocked && "a stalled submit blocked the command buffer class lock");
+        assert(!p->submittingAhead && p->inflight && foldPromises==promisesBefore+1);
+        assert(!dispatch_group_wait(submitting->_aheadSubmission, DISPATCH_TIME_NOW));
+        assert([submitting nvmtlAdvancePart] && submitting->_executionDone && !submitting->_cbError);
+        assert(completion->signals==1 && finishes==finishesBefore+1 && !atomic_load(&gsub_inflight));
+    }
+    // A failed submission must stay an ordering barrier until the worker
+    // reports the error. An ahead retry must never submit the following part.
+    {
+        NVMTLCommandBuffer *failed=makeCommand(nil,nil);
+        NVMTLCommandBuffer *later=makeCommand(nil,nil);
+        [failed->_parts addObject:later->_parts.firstObject];
+        const unsigned before=begins, promisesBefore=foldPromises;
+        submitResult=-1;
+        assert(![failed nvmtlSubmitAhead] && begins==before+1);
+        submitResult=0;
+        assert(![failed nvmtlSubmitAhead] && begins==before+1 && foldPromises==promisesBefore);
+        assert([failed nvmtlAdvancePart] && failed->_cbError && !failed->_nextPart);
+    }
+    // A terminal signal can leave room for the next queue reservation before
+    // the worker reaches it. It must neither submit GPU work nor promise a
+    // signal to another queue. Check the individual and batched event forms.
+    foldEmptyParts=YES;
+    event->expected=cpu[0];
+    for (unsigned batched=0; batched<2; batched++) {
+        NVMTLCommandBuffer *signal=makeCommand(nil,batched?nil:event);
+        NVMTLSubmissionPart *tail=signal->_parts.lastObject;
+        tail->encoders=0;
+        if (batched) tail->signals=@[@[event,@1]];
+        const unsigned before=begins, signalsBefore=event->signals, promisesBefore=foldPromises;
+        assert([signal nvmtlSubmitAhead] && "a terminal event must not block the next reservation");
+        assert(begins==before && event->signals==signalsBefore && foldPromises==promisesBefore);
+        assert(tail->commands.cb && !signal->_nextPart && !signal->_executionDone);
+        assert([signal nvmtlAdvancePart] && signal->_executionDone && !signal->_cbError);
+        assert(begins==before && event->signals==signalsBefore+1 && foldPromises==promisesBefore);
+    }
+    foldEmptyParts=NO;
     // WindowServer with the kernel marks on. A surface's pending mark holds its swap and any CPU page-off, so it must
     // stay until every write to the surface in flight has landed; with the page-off wait (KERNEL_HALF=1) the commit also
     // marks the VRAM newest, and without it (a plugin paired with an older accelerator) it must not.

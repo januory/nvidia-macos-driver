@@ -15,8 +15,9 @@ STUB = r'''#ifndef NVMTL_TEX_UPLOAD_H
 typedef struct { uint64_t infl; } nvmtl_up_state;
 typedef enum { NVMTL_UP_SUBMIT_WAIT = 0, NVMTL_UP_SUBMIT_ASYNC = 1 } nvmtl_up_submit;
 /* guards DISABLED: never finish-first, consumers never wait -- the reverted #96 behaviour */
-static inline nvmtl_up_submit nvmtl_up_before_upload(const nvmtl_up_state *s, int async_flag, uint64_t *finish_first){
-    (void)s; *finish_first = 0; return async_flag ? NVMTL_UP_SUBMIT_ASYNC : NVMTL_UP_SUBMIT_WAIT; }
+static inline nvmtl_up_submit nvmtl_up_before_upload(const nvmtl_up_state *s, int async_flag, int exclusive_backing,
+                                                     uint64_t *finish_first){
+    (void)s; (void)exclusive_backing; *finish_first = 0; return async_flag ? NVMTL_UP_SUBMIT_ASYNC : NVMTL_UP_SUBMIT_WAIT; }
 static inline uint64_t nvmtl_up_before_consume(const nvmtl_up_state *s){ (void)s; return 0; }
 static inline void nvmtl_up_set(nvmtl_up_state *s, uint64_t i){ if(s) s->infl = i; }
 static inline void nvmtl_up_clear(nvmtl_up_state *s){ if(s) s->infl = 0; }

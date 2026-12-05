@@ -964,9 +964,12 @@ static NvU32 nvdec_class(void)
 // VP9 and AV1 too (NVENCVT_NO_HEVCDEC / _VP9DEC / _AV1DEC=1 leave one out).
 // On GA10x (RTX 30) the VP9 and AV1 decoders register: their method IDs are the same as Ada's (clc7b0.h and clc9b0.h
 // agree on every one of them) and GA10x's NVDEC has both. The H.264 / HEVC / MPEG decoders were written for Ada's NVDEC
-// (0xc9b0) and Turing's (0xc4b0) and were not tried on 0xc7b0, and a decoder that registers and then fails is worse than
-// none (VideoToolbox does not fall back to another decoder once it picked ours). NVENCVT_AMPERE_ALL_DEC=1 registers
-// them all anyway.
+// (0xc9b0) and Turing's (0xc4b0), and a decoder that registers and then fails is worse than none (VideoToolbox does not
+// fall back to another decoder once it picked ours), so they stay out unless a switch asks for them.
+// NVENCVT_AMPERE_ALL_DEC=1 registers all three. NVENCVT_AMPERE_HEVC=1 registers the HEVC decoder alone (hvc1 and hev1)
+// and leaves H.264 on the card's own decoder: measured on 0xc7b0, every frame of 4:2:0 8 and 10 bits up to
+// 3840x2160 and of 4:4:4 8 and 10 bits up to 1920x1080, video range and 4:4:4 full range, hvc1 and hev1, came out
+// identical to a software decode. H.264 and MPEG keep their one switch.
 OSStatus NVDecVT_Register(int rating)
 {
     gDLog = getenv("NVENCVT_LOG") != NULL;
@@ -974,7 +977,13 @@ OSStatus NVDecVT_Register(int rating)
     if (getenv("NVENCVT_NO_DEC")) return kVTCouldNotFindVideoDecoderErr;
     extern int gNvencvtGpu;   // vt/nvencvt.c: 1 Ada, 2 TU117 (GTX 1650: NVDEC 0xc4b0 has no AV1), 3 GA10x (RTX 30)
     const bool ampere = gNvencvtGpu == 3;
-    const bool av1Vp9Only = ampere && !getenv("NVENCVT_AMPERE_ALL_DEC");
+    const bool ampereAll = ampere && getenv("NVENCVT_AMPERE_ALL_DEC");           // H.264, avc3, HEVC and MPEG all register
+    const bool av1Vp9Only = ampere && !ampereAll;                                 // H.264, avc3 and MPEG stay out on GA10x
+    const bool hevcIn = !ampere || ampereAll || getenv("NVENCVT_AMPERE_HEVC");    // HEVC alone may join there
+    if (ampere && !ampereAll) {
+        if (hevcIn) DLOG("GA10x (RTX 30): VP9, AV1 and HEVC (NVENCVT_AMPERE_HEVC); H.264 and MPEG stay out (NVENCVT_AMPERE_ALL_DEC=1 registers them too)");
+        else DLOG("GA10x (RTX 30): VP9 and AV1 only (NVENCVT_AMPERE_HEVC=1 adds HEVC, NVENCVT_AMPERE_ALL_DEC=1 everything)");
+    }
     // Blackwell (4): H.264 alone. Its channel and NVDEC classes and the layout of its decoded planes are public
     // (open-gpu-kernel-modules, Mesa NIL) and the H.264 picture setup is nvdec_drv.h's, but no public header lists the
     // methods of class 0xcfb0, and the other codecs' decoders here untile every plane as Turing's.
@@ -995,7 +1004,7 @@ OSStatus NVDecVT_Register(int rating)
     if (!av1Vp9Only && !getenv("NVENCVT_NO_HEV1")) { OSStatus s3 = reg(CODEC_AVC3, info, (void *)NVDecVT_CreateInstance); DLOG("registered %s for avc3 -> %d", DECODER_ID, (int)s3); }
     CFRelease(info);
     DLOG("registered %s -> %d (rating %d)", DECODER_ID, (int)st, rating);
-    if (NV_HEVC_HDR && !av1Vp9Only && !h264Only && !getenv("NVENCVT_NO_HEVCDEC")) {   // HEVC (NVENCVT_NO_HEVCDEC=1 leaves it out): above NullMoth's own HEVC decoder too
+    if (NV_HEVC_HDR && hevcIn && !h264Only && !getenv("NVENCVT_NO_HEVCDEC")) {   // HEVC (NVENCVT_NO_HEVCDEC=1 leaves it out): above NullMoth's own HEVC decoder too
         const void *vh[] = { CFSTR(DECODER_ID_HEVC), CFSTR("NVDEC - HEVC - mickys/nvenc"), nr, kCFBooleanTrue };
         CFDictionaryRef ih = CFDictionaryCreate(NULL, k, vh, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         OSStatus sh = reg(kCMVideoCodecType_HEVC, ih, (void *)NVDecVT_CreateInstance);

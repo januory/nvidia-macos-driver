@@ -76,7 +76,7 @@ Two providers register with VideoToolbox: NullMoth's own libraries (carried bina
 |---|---|---|---|---|---|---|
 | Turing GTX 16, TU117 (b4b7 / c4b0) | own `_t2d`; nvencvt opt-in | own; nvencvt opt-in | VP9 nvencvt opt-in; no AV1 in hardware | nvencvt opt-in | own `_tu10x`; nvencvt opt-in | none in hardware |
 | Turing TU116, TU10x: GTX 1660, RTX 20 (c4b7 / c4b0) | own `_t2d`; nvencvt opt-in (new) | own; nvencvt opt-in (new) | VP9 nvencvt opt-in (new) | nvencvt opt-in (new) | own `_tu10x` only | none in hardware |
-| Ampere GA10x (c7b7 / c7b0) | own `_t2d`; nvencvt with `NVENCVT_AMPERE_ALL_DEC=1` | own; nvencvt with the same switch | nvencvt auto | nvencvt with the same switch | own `_ga10x`; nvencvt with `NVENCVT_AMPERE_ENC=1`, untried | none in hardware |
+| Ampere GA10x (c7b7 / c7b0) | own `_t2d`; nvencvt with `NVENCVT_AMPERE_ALL_DEC=1` | own; nvencvt with `NVENCVT_AMPERE_HEVC=1` (4:2:0 and 4:4:4, measured on GA10x) or `NVENCVT_AMPERE_ALL_DEC=1` | nvencvt auto | nvencvt with the same switch | own `_ga10x`; nvencvt with `NVENCVT_AMPERE_ENC=1`, untried | none in hardware |
 | Ada (c9b7 / c9b0) | nvencvt auto (own `_t2d` registers below it) | nvencvt auto (own below it) | nvencvt auto | nvencvt auto | nvencvt auto (own: none) | nvencvt auto |
 | Blackwell (cfb7 / cfb0) | own `libnvdec_h264`; nvencvt opt-in (new, not yet run on a card) | own only | - | - | own `libnvenc_h264`, `libnvenc_hevc` only | - |
 
@@ -89,6 +89,13 @@ What each carried library is still needed for, and what is missing before `libnv
   upstream ran its H.264 decoder on TU117 and Ada, not on GA10x.
 * `libnvdec_hevc.dylib`: HEVC decode on Turing, Ampere and Blackwell. Blackwell is the hard one: `libnvencvt`'s HEVC
   decoder is written to Ada's method list (open-gpu-doc `clc9b0.h`), and open-gpu-doc has no header for 0xcfb0.
+  On Ampere `libnvencvt` can take HEVC with `NVENCVT_AMPERE_HEVC=1`, which leaves H.264 on `_t2d`: measured on GA10x, every
+  frame of 4:2:0 and 4:4:4, 8 and 10 bits, decoded identically to a software decode. `libnvdec_hevc.dylib` itself refuses 4:4:4
+  (`Main/Main10 4:2:0 only`), so without that switch a 4:4:4 stream falls to Apple's software decoder.
+  A client that asks for the other range of the same layout gets frames in its own format from `libnvencvt`: the
+  library scales the samples itself, because VideoToolbox's conversion faults in CoreVideo when the client's
+  destination attributes dictionary was built without key/value callbacks (BKWorkspace's Tencent decoder sends
+  `{ PixelFormatType: '444f' }` that way).
 * `libnvenc_h264.dylib`, `libnvenc_hevc.dylib`: Blackwell encode. `nvenc_drv.h` lists no picture-setup magic for
   0xcfb7 and upstream has no setup for it.
 * `libnvenc_h264_ga10x.dylib`, `libnvenc_hevc_ga10x.dylib`: Ampere encode (upstream's setups are Ada's and TU117's).

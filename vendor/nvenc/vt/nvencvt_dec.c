@@ -83,7 +83,9 @@ typedef struct {
     Mpeg4Dec *m4;                   // MPEG-4 Part 2 (with rm)
     int nalLen, w, h;
     OSType pf;                      // output pixel format (VP9: depends on the bit depth)
+    OSType pfOut;                   // the client's format when it differs only by range (see set_output)
     CVPixelBufferPoolRef ownPool;   // our own pool, made with the client's destination attributes (see set_output)
+    CVPixelBufferPoolRef sessionPool;
     CFDictionaryRef colour;         // colour attachments for the output (from the format description)
     unsigned frames, errors;
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
@@ -175,6 +177,22 @@ static int open_vp9(DState *s, unsigned w, unsigned h, int depth)
 
 // ---- base object ----
 static void out_drain(DState *s);
+static void clear_output_pools(DState *s)
+{
+    CVPixelBufferPoolRelease(s->ownPool);
+    CVPixelBufferPoolRelease(s->sessionPool);
+    s->ownPool = s->sessionPool = NULL;
+}
+
+static CVPixelBufferPoolRef session_output_pool(DState *s)
+{
+    if (!s->sessionPool) {
+        // VideoToolbox can update its pool state in the getter and during frame emission.
+        out_drain(s);
+        s->sessionPool = CVPixelBufferPoolRetain(VTDecoderSessionGetPixelBufferPool(s->session));
+    }
+    return s->sessionPool;
+}
 static OSStatus b_invalidate(CMBaseObjectRef o)
 {
     DState *s = dstate(o); if (!s) return noErr;
@@ -195,7 +213,7 @@ static OSStatus b_invalidate(CMBaseObjectRef o)
         s->opened = false;
     }
     if (s->fmt) { CFRelease(s->fmt); s->fmt = NULL; }
-    if (s->ownPool) { CVPixelBufferPoolRelease(s->ownPool); s->ownPool = NULL; }
+    clear_output_pools(s);
     if (s->colour) { CFRelease(s->colour); s->colour = NULL; }
     if (s->frames) DLOG("per frame: decodeFrame %.2f ms (engine %.2f, pool %.2f, copy %.2f, emit %.2f), outside %.2f ms",
          s->tIn / s->frames, s->tEngine / s->frames, s->tPool / s->frames, s->tCopy / s->frames, s->tEmit / s->frames, s->tOut / s->frames);
@@ -459,31 +477,137 @@ static OSStatus d_startSession(VTVideoDecoderRef o, VTVideoDecoderSession sessio
     return st;
 }
 
+// Same layout and depth, the other range: the client's format can be produced here by scaling the samples.
+static bool range_pair(OSType decoded, OSType asked)
+{
+    return (decoded == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && asked == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
+           (decoded == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange && asked == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ||
+           (decoded == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange && asked == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ||
+           (decoded == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange && asked == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) ||
+           (decoded == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange && asked == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange) ||
+           (decoded == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange && asked == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange) ||
+           (decoded == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange && asked == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) ||
+           (decoded == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange && asked == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange);
+}
+static bool ten_bit_fmt(OSType pf)
+{
+    return pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+           pf == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+}
+static bool full_range_fmt(OSType pf)
+{
+    return pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+           pf == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange || pf == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+}
+static bool fmt_444(OSType pf)
+{
+    return pf == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange || pf == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange ||
+           pf == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange || pf == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+}
+static int clamp_sample(int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; }
+static int scale_luma(int v, bool ten, bool to_full)
+{
+    if (ten) return to_full ? ((v - 64) * 1023 + 438) / 876 : (v * 876 + 511) / 1023 + 64;
+    return to_full ? ((v - 16) * 255 + 109) / 219 : (v * 219 + 127) / 255 + 16;
+}
+static int scale_chroma(int v, bool ten, bool to_full)
+{
+    const int center = ten ? 512 : 128;
+    const int full_span = ten ? 1023 : 255;
+    const int video_span = ten ? 896 : 224;
+    const int numerator = (v - center) * (to_full ? full_span : video_span);
+    const int denominator = to_full ? video_span : full_span;
+    const int rounded = (numerator + (numerator < 0 ? -denominator / 2 : denominator / 2)) / denominator;
+    return center + rounded;
+}
+// A lookup per sample is exact and much faster than the integer division in the copy path: a 1920x912 4:4:4 frame
+// is 5.3 million samples, and the tables (4x256 bytes for 8-bit, 4x2 KB for 10-bit) stay in the first-level cache.
+static uint8_t g_tab8[2][2][256];       // [to full][chroma][sample]
+static uint16_t g_tab10[2][2][1024];
+static pthread_once_t g_tab_once = PTHREAD_ONCE_INIT;
+static void build_range_tables(void)
+{
+    for (int full = 0; full < 2; full++) {
+        for (int v = 0; v < 256; v++) {
+            g_tab8[full][0][v] = (uint8_t)clamp_sample(scale_luma(v, false, full), 255);
+            g_tab8[full][1][v] = (uint8_t)clamp_sample(scale_chroma(v, false, full), 255);
+        }
+        for (int v = 0; v < 1024; v++) {
+            g_tab10[full][0][v] = (uint16_t)clamp_sample(scale_luma(v, true, full), 1023);
+            g_tab10[full][1][v] = (uint16_t)clamp_sample(scale_chroma(v, true, full), 1023);
+        }
+    }
+}
+// Scale a picture just copied into `y` / `uv` from the decoded range to the client's format's range, in place.
+static void range_convert(uint8_t *y, size_t ys, uint8_t *uv, size_t uvs, unsigned w, unsigned h, OSType dec, OSType out)
+{
+    const bool ten = ten_bit_fmt(dec), toFull = full_range_fmt(out), f444 = fmt_444(dec);
+    const unsigned cw = f444 ? w : (w + 1) / 2, ch = f444 ? h : (h + 1) / 2;
+    const int dir = toFull ? 1 : 0;
+    pthread_once(&g_tab_once, build_range_tables);
+    if (!ten) {
+        const uint8_t *tl = g_tab8[dir][0], *tc = g_tab8[dir][1];
+        for (unsigned r = 0; r < h; r++) { uint8_t *p = y + (size_t)r * ys; for (unsigned x = 0; x < w; x++) p[x] = tl[p[x]]; }
+        for (unsigned r = 0; r < ch; r++) { uint8_t *p = uv + (size_t)r * uvs; for (unsigned x = 0; x < 2 * cw; x++) p[x] = tc[p[x]]; }
+    } else {
+        const uint16_t *tl = g_tab10[dir][0], *tc = g_tab10[dir][1];
+        for (unsigned r = 0; r < h; r++) { uint8_t *p = y + (size_t)r * ys;
+            for (unsigned x = 0; x < w; x++) { uint16_t *q = (uint16_t *)(p + 2 * x); *q = (uint16_t)(tl[*q >> 6] << 6); } }
+        for (unsigned r = 0; r < ch; r++) { uint8_t *p = uv + (size_t)r * uvs;
+            for (unsigned x = 0; x < 2 * cw; x++) { uint16_t *q = (uint16_t *)(p + 2 * x); *q = (uint16_t)(tc[*q >> 6] << 6); } }
+    }
+}
+
+static void copy_output_attribute(const void *key, const void *value, void *context)
+{
+    CFDictionarySetValue((CFMutableDictionaryRef)context, key, value);
+}
+
+static CFMutableDictionaryRef copy_output_attributes(CFDictionaryRef attributes)
+{
+    // MutableCopy preserves the client's callbacks, which may not retain values.
+    CFMutableDictionaryRef copy = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                            &kCFTypeDictionaryValueCallBacks);
+    if (attributes) CFDictionaryApplyFunction(attributes, copy_output_attribute, copy);
+    return copy;
+}
+
 // The pixel buffer attributes for the session (our format, the range the stream says) and the colour attachments
 static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoFormatDescriptionRef fmt, OSType pf, bool full)
 {
     OSStatus st;
     s->pf = pf;
+    s->pfOut = 0;
+    CFDictionaryRef dst = VTDecoderSessionGetDestinationPixelBufferAttributes(session);
+    if (dst) CFRetain(dst);
+    CFNumberRef dpf = dst ? CFDictionaryGetValue(dst, kCVPixelBufferPixelFormatTypeKey) : NULL; OSType want = 0;
+    const bool haveWant = dpf && CFGetTypeID(dpf) == CFNumberGetTypeID() && CFNumberGetValue(dpf, kCFNumberSInt32Type, &want);
+    int dw = s->w, dh = s->h; CFNumberRef x;
+    if (dst && (x = CFDictionaryGetValue(dst, kCVPixelBufferWidthKey)) && CFGetTypeID(x) == CFNumberGetTypeID()) CFNumberGetValue(x, kCFNumberIntType, &dw);
+    if (dst && (x = CFDictionaryGetValue(dst, kCVPixelBufferHeightKey)) && CFGetTypeID(x) == CFNumberGetTypeID()) CFNumberGetValue(x, kCFNumberIntType, &dh);
+    // The client asks for the other range of the same layout ('444v' stream, '444f' buffers): scale the samples here and
+    // hand out the asked-for format. VideoToolbox's own conversion creates its buffer with the client's destination
+    // attributes, and a dictionary built without key/value callbacks (BKWorkspace's Tencent decoder sends exactly
+    // { PixelFormatType: '444f' } with NULL callbacks) faults CoreVideo's setDefaultAttachments there.
+    if (haveWant && dw == s->w && dh == s->h && range_pair(pf, want)) s->pfOut = want;
+    const OSType outpf = s->pfOut ? s->pfOut : pf;
     if (gDLog) {   // what the client asked for (T8.06: matching it avoids a conversion inside EmitDecodedFrame)
-        CFDictionaryRef dst = VTDecoderSessionGetDestinationPixelBufferAttributes(session);
         CFStringRef ds = dst ? CFCopyDescription(dst) : NULL; char buf[2048] = "(none)";
         if (ds) { CFStringGetCString(ds, buf, sizeof buf, kCFStringEncodingUTF8); CFRelease(ds); }
         for (char *c = buf; *c; c++) if (*c == '\n') *c = ' ';
         DLOG("destination attributes: %s", buf);
     }
-    CFNumberRef npf = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf), nw = CFNumberCreate(NULL, kCFNumberIntType, &s->w), nh = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
+    CFNumberRef npf = CFNumberCreate(NULL, kCFNumberSInt32Type, &outpf), nw = CFNumberCreate(NULL, kCFNumberIntType, &s->w), nh = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
     CFDictionaryRef ios = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     const void *k[] = { kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey };
     const void *v[] = { npf, nw, nh, ios };
     CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     // When the client asks for the format we produce, hand out buffers made exactly to its attributes: otherwise
     // VideoToolbox copies every frame into a compatible one inside EmitDecodedFrame (ffmpeg asks for OpenGL-compatible
-    // IOSurfaces: 18.7 ms per 4K frame).
-    CFDictionaryRef dst = VTDecoderSessionGetDestinationPixelBufferAttributes(session);
-    if (dst) CFRetain(dst);   // also for our own pool below (released at its end)
-    CFNumberRef dpf = dst ? CFDictionaryGetValue(dst, kCVPixelBufferPixelFormatTypeKey) : NULL; OSType want = 0;
-    if (!getenv("NVDEC_OWNATTRS") && dpf && CFGetTypeID(dpf) == CFNumberGetTypeID() && CFNumberGetValue(dpf, kCFNumberSInt32Type, &want) && want == pf) {
-        CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dst);
+    // IOSurfaces: 18.7 ms per 4K frame). This also applies when we convert to the requested range.
+    if (!getenv("NVDEC_OWNATTRS") && haveWant && want == outpf && dw == s->w && dh == s->h) {
+        CFMutableDictionaryRef m = copy_output_attributes(dst);
+        CFDictionarySetValue(m, kCVPixelBufferPixelFormatTypeKey, npf);
         CFDictionarySetValue(m, kCVPixelBufferWidthKey, nw); CFDictionarySetValue(m, kCVPixelBufferHeightKey, nh);
         if (!CFDictionaryContainsKey(m, kCVPixelBufferIOSurfacePropertiesKey)) CFDictionarySetValue(m, kCVPixelBufferIOSurfacePropertiesKey, ios);
         CFRelease(attrs); attrs = m;
@@ -494,8 +618,7 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
         CFRelease(attrs); attrs = m;
     }
     st = VTDecoderSessionSetPixelBufferAttributes(session, attrs);
-    CFRelease(attrs); CFRelease(ios); CFRelease(npf); CFRelease(nw); CFRelease(nh);
-    // Our own pool, made with the client's destination attributes verbatim (PR #1). A client that asks for an
+    // Our own pool normally shares the session attributes. A client that asks for an
     // OpenGL-compatible buffer (ffmpeg, mpv: kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey) cannot have one on
     // this system: CVPixelBufferIsCompatibleWithAttributes answers 0 for every buffer, even one made with those very
     // attributes. VideoToolbox then transfers every decoded picture into a buffer of its own (14-32 ms per 4K frame
@@ -504,25 +627,30 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
     // Only when such a buffer holds our picture as it is: the client's pixel format is ours (one format, not a list) and
     // its size, if it names one, is the picture's; anything else (BGRA, 8-bit for a 10-bit stream, a scaled size) keeps
     // the session's pool and VideoToolbox's conversion. NVDEC_NOOWNPOOL=1 leaves it out. (T8.07 measured the transfer.)
-    if (s->ownPool) { CVPixelBufferPoolRelease(s->ownPool); s->ownPool = NULL; }
-    if (dst && !getenv("NVDEC_NOOWNPOOL")) {
-        int dw = s->w, dh = s->h; CFNumberRef x;
-        if ((x = CFDictionaryGetValue(dst, kCVPixelBufferWidthKey)) && CFGetTypeID(x) == CFNumberGetTypeID()) CFNumberGetValue(x, kCFNumberIntType, &dw);
-        if ((x = CFDictionaryGetValue(dst, kCVPixelBufferHeightKey)) && CFGetTypeID(x) == CFNumberGetTypeID()) CFNumberGetValue(x, kCFNumberIntType, &dh);
-        const bool fits = want == pf && dw == s->w && dh == s->h;
-        if (fits) {
-            CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, dst);   // the size made explicit (a pool needs one)
-            CFNumberRef w2 = CFNumberCreate(NULL, kCFNumberIntType, &s->w), h2 = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
-            CFDictionarySetValue(m, kCVPixelBufferWidthKey, w2); CFDictionarySetValue(m, kCVPixelBufferHeightKey, h2);
-            CFRelease(w2); CFRelease(h2);
-            CVPixelBufferPoolRef pool = NULL;
-            if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, m, &pool) == kCVReturnSuccess && pool) s->ownPool = pool;
-            else if (pool) CVPixelBufferPoolRelease(pool);
-            CFRelease(m);
+    clear_output_pools(s);
+    if (!getenv("NVDEC_NOOWNPOOL") && (s->pfOut || (haveWant && want == pf && dw == s->w && dh == s->h))) {
+        CFDictionaryRef pool_attrs = attrs;
+        if (getenv("NVDEC_OWNATTRS")) {
+            CFMutableDictionaryRef m = copy_output_attributes(dst);
+            CFDictionarySetValue(m, kCVPixelBufferPixelFormatTypeKey, npf);
+            CFDictionarySetValue(m, kCVPixelBufferWidthKey, nw);
+            CFDictionarySetValue(m, kCVPixelBufferHeightKey, nh);
+            if (!CFDictionaryContainsKey(m, kCVPixelBufferIOSurfacePropertiesKey))
+                CFDictionarySetValue(m, kCVPixelBufferIOSurfacePropertiesKey, ios);
+            if (!getenv("NVDEC_NOMETAL"))
+                CFDictionarySetValue(m, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+            pool_attrs = m;
         }
-        DLOG("  our own pool: %s", s->ownPool ? "yes (the client's destination attributes)" : fits ? "no (CVPixelBufferPoolCreate failed)"
-                                    : "no (the client's format or size is not the picture's: the session's pool, VideoToolbox converts)");
+        CVPixelBufferPoolRef pool = NULL;
+        if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, pool_attrs, &pool) == kCVReturnSuccess && pool) s->ownPool = pool;
+        else if (pool) CVPixelBufferPoolRelease(pool);
+        if (pool_attrs != attrs) CFRelease(pool_attrs);
+        DLOG("  our own pool: %s", s->ownPool ? (s->pfOut ? "yes (converted range, client attributes)" : "yes (the client's destination attributes)") : "no (CVPixelBufferPoolCreate failed)");
+    } else if (dst) {
+        DLOG("  our own pool: no (the client's format or size is not the picture's: the session's pool, VideoToolbox converts)");
     }
+    CFRelease(attrs);
+    CFRelease(ios); CFRelease(npf); CFRelease(nw); CFRelease(nh);
     if (dst) CFRelease(dst);
     CFMutableDictionaryRef col = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     // colour description and HDR metadata from the format description (the extension keys are the attachment keys), as
@@ -530,6 +658,7 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
     const CFStringRef ck[] = { kCMFormatDescriptionExtension_ColorPrimaries, kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionExtension_YCbCrMatrix,
                                NV13_DO(kCMFormatDescriptionExtension_MasteringDisplayColorVolume, kCMFormatDescriptionExtension_ContentLightLevelInfo) };
     for (int i = 0; i < (int)(sizeof ck / sizeof ck[0]); i++) { CFTypeRef x = CMFormatDescriptionGetExtension(fmt, ck[i]); if (x) CFDictionarySetValue(col, ck[i], x); }
+    if (s->colour) CFRelease(s->colour);
     s->colour = col;
     DLOG("startSession: pixel buffer attributes -> %d (%s range)", (int)st, full ? "full" : "video");
     return noErr;
@@ -545,16 +674,16 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
         // a new frame size: give VideoToolbox pixel buffer attributes of that size (else it converts each picture to the
         // old size for clients like ffmpeg that keep their session across the change: AV1 after a new sequence header)
         DLOG("frame size %dx%d -> %ux%u: new pixel buffer attributes", s->w, s->h, w, h);
+        out_drain(s);
         s->w = (int)w; s->h = (int)h;
         set_output(s, s->session, s->fmt, s->pf, s->pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
     }
-    CVPixelBufferPoolRef pool = s->ownPool ? s->ownPool : VTDecoderSessionGetPixelBufferPool(s->session);
+    CVPixelBufferPoolRef pool = s->ownPool ? s->ownPool : session_output_pool(s);
     if (pool && (int)w == s->w && (int)h == s->h) return CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
     CFDictionaryRef pa = pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : NULL;
-    CFMutableDictionaryRef a = pa ? CFDictionaryCreateMutableCopy(NULL, 0, pa)
-                                  : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef a = copy_output_attributes(pa);
     CFDictionaryRemoveValue(a, kCVPixelBufferWidthKey); CFDictionaryRemoveValue(a, kCVPixelBufferHeightKey);
-    const OSStatus r = CVPixelBufferCreate(NULL, w, h, s->pf, a, pb);
+    const OSStatus r = CVPixelBufferCreate(NULL, w, h, s->pfOut ? s->pfOut : s->pf, a, pb);
     CFRelease(a);
     return r;
 }
@@ -578,6 +707,7 @@ static void out_copy(DState *s, OutJob *j)
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
+    if (s->pfOut && s->pfOut != s->pf) range_convert(y, ys, uv, uvs, j->w, j->h, s->pf, s->pfOut);
     CVPixelBufferUnlockBaseAddress(pb, 0);
     if (s->colour && !getenv("NVDEC_NOCOLOUR")) CVBufferSetAttachments(pb, s->colour, kCVAttachmentMode_ShouldPropagate);
     j->usCopy = (unsigned)((nowms() - tc) * 1000);
@@ -648,7 +778,9 @@ static void out_deliver(DState *s, OutJob *j)
 // asynchronous output needs a surface beyond what the stream holds as references: not for streams that use (nearly) all
 static bool out_async_ok(DState *s)
 {
-    if (s->codec == kCMVideoCodecType_HEVC) return s->hevc && s->hevc->max_dec_pic <= HEVC_SURFACES - 2;
+    // Keep HEVC frame emission on the decode thread. VideoToolbox can fault while
+    // allocating its output buffer when the HEVC worker emits concurrently with decode.
+    if (s->codec == kCMVideoCodecType_HEVC) return false;
     if (s->codec == CODEC_VP9 || s->codec == CODEC_AV1 || is_mpeg12(s->codec) || s->codec == kCMVideoCodecType_MPEG4Video) return true;
     int refs = 0;
     for (int i = 0; i < 32; i++) if (s->dec.params.sps[i].max_num_ref_frames > refs) refs = s->dec.params.sps[i].max_num_ref_frames;
@@ -840,7 +972,7 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
     }
     if (!res && r == 1) {
         s->tEngine += s->dec.engine_ms; double tp = nowms();
-        CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(s->session); OSStatus cst = pool ? CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) : -1;
+        CVPixelBufferPoolRef pool = session_output_pool(s); OSStatus cst = pool ? CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) : -1;
         if (!cst && pb && gDLog && s->frames == 0) {   // does the client consider our buffer compatible? (else VT transfers every frame)
             typedef Boolean (*CompatFn)(CVPixelBufferRef, CFDictionaryRef);
             CompatFn compat = (CompatFn)dlsym(RTLD_DEFAULT, "CVPixelBufferIsCompatibleWithAttributes");
@@ -964,9 +1096,12 @@ static NvU32 nvdec_class(void)
 // VP9 and AV1 too (NVENCVT_NO_HEVCDEC / _VP9DEC / _AV1DEC=1 leave one out).
 // On GA10x (RTX 30) the VP9 and AV1 decoders register: their method IDs are the same as Ada's (clc7b0.h and clc9b0.h
 // agree on every one of them) and GA10x's NVDEC has both. The H.264 / HEVC / MPEG decoders were written for Ada's NVDEC
-// (0xc9b0) and Turing's (0xc4b0) and were not tried on 0xc7b0, and a decoder that registers and then fails is worse than
-// none (VideoToolbox does not fall back to another decoder once it picked ours). NVENCVT_AMPERE_ALL_DEC=1 registers
-// them all anyway.
+// (0xc9b0) and Turing's (0xc4b0), and a decoder that registers and then fails is worse than none (VideoToolbox does not
+// fall back to another decoder once it picked ours), so they stay out unless a switch asks for them.
+// NVENCVT_AMPERE_ALL_DEC=1 registers all three. NVENCVT_AMPERE_HEVC=1 registers the HEVC decoder alone (hvc1 and hev1)
+// and leaves H.264 on the card's own decoder: measured on 0xc7b0, every frame of 4:2:0 8 and 10 bits up to
+// 3840x2160 and of 4:4:4 8 and 10 bits up to 1920x1080, video range and 4:4:4 full range, hvc1 and hev1, came out
+// identical to a software decode. H.264 and MPEG keep their one switch.
 OSStatus NVDecVT_Register(int rating)
 {
     gDLog = getenv("NVENCVT_LOG") != NULL;
@@ -974,7 +1109,13 @@ OSStatus NVDecVT_Register(int rating)
     if (getenv("NVENCVT_NO_DEC")) return kVTCouldNotFindVideoDecoderErr;
     extern int gNvencvtGpu;   // vt/nvencvt.c: 1 Ada, 2 TU117 (GTX 1650: NVDEC 0xc4b0 has no AV1), 3 GA10x (RTX 30)
     const bool ampere = gNvencvtGpu == 3;
-    const bool av1Vp9Only = ampere && !getenv("NVENCVT_AMPERE_ALL_DEC");
+    const bool ampereAll = ampere && getenv("NVENCVT_AMPERE_ALL_DEC");           // H.264, avc3, HEVC and MPEG all register
+    const bool av1Vp9Only = ampere && !ampereAll;                                 // H.264, avc3 and MPEG stay out on GA10x
+    const bool hevcIn = !ampere || ampereAll || getenv("NVENCVT_AMPERE_HEVC");    // HEVC alone may join there
+    if (ampere && !ampereAll) {
+        if (hevcIn) DLOG("GA10x (RTX 30): VP9, AV1 and HEVC (NVENCVT_AMPERE_HEVC); H.264 and MPEG stay out (NVENCVT_AMPERE_ALL_DEC=1 registers them too)");
+        else DLOG("GA10x (RTX 30): VP9 and AV1 only (NVENCVT_AMPERE_HEVC=1 adds HEVC, NVENCVT_AMPERE_ALL_DEC=1 everything)");
+    }
     // Blackwell (4): H.264 alone. Its channel and NVDEC classes and the layout of its decoded planes are public
     // (open-gpu-kernel-modules, Mesa NIL) and the H.264 picture setup is nvdec_drv.h's, but no public header lists the
     // methods of class 0xcfb0, and the other codecs' decoders here untile every plane as Turing's.
@@ -995,11 +1136,16 @@ OSStatus NVDecVT_Register(int rating)
     if (!av1Vp9Only && !getenv("NVENCVT_NO_HEV1")) { OSStatus s3 = reg(CODEC_AVC3, info, (void *)NVDecVT_CreateInstance); DLOG("registered %s for avc3 -> %d", DECODER_ID, (int)s3); }
     CFRelease(info);
     DLOG("registered %s -> %d (rating %d)", DECODER_ID, (int)st, rating);
-    if (NV_HEVC_HDR && !av1Vp9Only && !h264Only && !getenv("NVENCVT_NO_HEVCDEC")) {   // HEVC (NVENCVT_NO_HEVCDEC=1 leaves it out): above NullMoth's own HEVC decoder too
+    if (NV_HEVC_HDR && hevcIn && !h264Only && !getenv("NVENCVT_NO_HEVCDEC")) {   // HEVC (NVENCVT_NO_HEVCDEC=1 leaves it out): above NullMoth's own HEVC decoder too
         const void *vh[] = { CFSTR(DECODER_ID_HEVC), CFSTR("NVDEC - HEVC - mickys/nvenc"), nr, kCFBooleanTrue };
         CFDictionaryRef ih = CFDictionaryCreate(NULL, k, vh, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         OSStatus sh = reg(kCMVideoCodecType_HEVC, ih, (void *)NVDecVT_CreateInstance);
-        if (!getenv("NVENCVT_NO_HEV1")) { OSStatus s1 = reg(CODEC_HEV1, ih, (void *)NVDecVT_CreateInstance); DLOG("registered %s for hev1 -> %d", DECODER_ID_HEVC, (int)s1); }
+        if (av1Vp9Only && sh == noErr) st = noErr;
+        if (!getenv("NVENCVT_NO_HEV1")) {
+            OSStatus s1 = reg(CODEC_HEV1, ih, (void *)NVDecVT_CreateInstance);
+            if (av1Vp9Only && s1 == noErr) st = noErr;
+            DLOG("registered %s for hev1 -> %d", DECODER_ID_HEVC, (int)s1);
+        }
         CFRelease(ih);
         DLOG("registered %s -> %d (rating %d)", DECODER_ID_HEVC, (int)sh, rating);
     }

@@ -11,6 +11,25 @@ Changes made here, in this order of importance:
                  with no B pictures. Without the declaration VideoToolbox drops the encoder from the candidates of any
                  client that asks for low-latency rate control (FFmpeg's low_delay, Sunshine), and answers -12902.
 
+  vt/nvencvt_dec.c   NVENCVT_AMPERE_HEVC=1 registers the HEVC decoder alone on GA10x (0xc7b0), where H.264 and MPEG keep
+                 their one switch, NVENCVT_AMPERE_ALL_DEC=1 (tools/test_nvencvt_ampere_hevc.py). Measured on GA10x: every
+                 frame of 4:2:0 8 and 10 bits up to 3840x2160 and of 4:4:4 8 and 10 bits up to 1920x1080, video range and
+                 4:4:4 full range, hvc1 and hev1, identical to a software decode. H.264 on GA10x was tried for one 8-bit
+                 4:2:0 stream; MPEG was not.
+                 HEVC frames are emitted synchronously on the decode thread (out_async_ok returns false): VideoToolbox
+                 could fault in CoreVideo while allocating its output buffer when the HEVC worker emitted concurrently
+                 with decode. H.264 keeps its asynchronous delivery.
+                 A client that asks for the other range of the same layout (a video-range stream delivered as '444f',
+                 say) gets the samples scaled here and the asked-for format, instead of VideoToolbox converting: that
+                 conversion creates its buffer from the client's destination attributes, and a dictionary without
+                 key/value callbacks (BKWorkspace's Tencent decoder sends exactly { PixelFormatType } with NULL
+                 callbacks) faults CoreVideo's setDefaultAttachments. Same layout and depth only; anything else still
+                 goes through VideoToolbox. 8/10 bits, 4:2:0 and 4:4:4, both directions, differ from its conversion by
+                 at most 1-2 LSB (tools/test_nvencvt_range.py checks the table and the scaling). The scaling is a
+                 256- or 1024-entry lookup built once per process: a division per sample cost 5.2 ms of a 1920x912
+                 4:4:4 frame's copy, the lookup about 1.5 ms, for identical output; at 3440x1440 the copy falls from
+                 14.7 to 5.2 ms.
+
   src/hevcparse.c, src/h264parse.c, src/av1parse.c  Fixes found by running the parsers under AddressSanitizer with a coverage-guided
                  fuzzer (tools/test_nvenc_parsers.py holds one case for each; to be sent upstream):
                  - ue() clamps to 2^28: a code up to 2^32 - 2 became a negative int, passed "id > max" checks and indexed the SPS / PPS

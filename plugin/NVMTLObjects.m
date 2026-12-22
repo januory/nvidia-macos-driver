@@ -1859,7 +1859,9 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
         id monitor = objc_getAssociatedObject(t, &key);
         if (!monitor) {
             if (!monitors) monitors = [NSMapTable strongToWeakObjectsMapTable];
-            NSArray *surface = @[@(IOSurfaceGetID(t->_surf)), @(t->_plane)];
+            // NSArray hashes by count, putting every two-element key in the same probe chain.
+            // Keep the surface id in the low bits so plane zero also hashes well.
+            NSNumber *surface = @(((uint64_t)t->_plane << 32) | IOSurfaceGetID(t->_surf));
             monitor = [monitors objectForKey:surface];
             if (!monitor) { monitor = [NSObject new]; [monitors setObject:monitor forKey:surface]; }
             objc_setAssociatedObject(t, &key, monitor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1968,7 +1970,8 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (base && row && nvmtl_surfin_import()) {
         const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
         nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off,
+                                       &r->_hostPages, r->_surf);
         nvmtl_vk_host_pages_key(0, 0);
     }
     if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
@@ -1981,9 +1984,8 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     }
 }
 - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
-// A re-mark after the commit's (nvmtlSurfaceOutDirtied:) that found the accelerator lock taken is retried here, off the
-// completion thread: a CPU lock that paged the surface off between the commit's two marks would otherwise leave its
-// unfinished copy current until the surface is drawn again. Each retry is again a try that never waits for the lock,
+// Only a re-mark can be deferred. The commit already marked VRAM newest, but a CPU
+// lock may have paged it off in between. Retry without waiting for the lock,
 // right after checking that the seed has not moved (a CPU write, or a newer commit marked it again): a mark that waited
 // for the lock could land after a CPU write that came in meanwhile and make the older VRAM current over it. 50 tries,
 // 2 ms apart; the texture then follows the seed the mark left.
@@ -2005,11 +2007,16 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         }
     });
 }
-// dirtied: the commit already marked this surface's shared VRAM newest in the kernel (WindowServer, with an accelerator
-// whose page-off waits for the GPU). It is marked again in case a CPU lock paged it off since, but only if the accelerator
-// lock is free: a page-off waiting for another surface's pending GPU write holds that lock until the write is released,
-// by the same completion thread that would be blocked here. Taken, the commit's mark stands and the re-mark is retried
-// off this thread (nvmtl_surface_remark_later).
+// Whether a first mark may be a try: the accelerator's answer, read once per process (the probe walks the IORegistry).
+static BOOL nvmtl_surface_try_on(void) {
+    static BOOL on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ on = nvmtl_vk_accel_surface_wait() != 0; });
+    return on;
+}
+// A blocking dirty ioctl can prevent a page-off from receiving the release it needs.
+// When the first try is busy, publish through the ordinary copy-out path before
+// signaling events. Until a mark succeeds, CPU readers may still see the old pages.
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
@@ -2017,9 +2024,13 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
-    const int marked = !r->_vramOn ? -1 : dirtied ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
-                                                   : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
-    if (r->_vramOn && (dirtied || !marked)) {
+    int marked = -1;
+    if (r->_vramOn) {
+        const uint32_t sid = IOSurfaceGetID(r->_surf);
+        marked = (dirtied || nvmtl_surface_try_on()) ? nvmtl_vk_surface_dirty_try(sid, (uint32_t)r->_plane)
+                                                     : nvmtl_vk_surface_dirty(sid, (uint32_t)r->_plane);
+    }
+    if (r->_vramOn && (dirtied || marked == 0)) {
         uint32_t seed = IOSurfaceGetSeed(r->_surf);
         r->_surfSeed = seed; r->_surfSynced = YES;
         r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, seed);
@@ -2072,12 +2083,19 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
 - (IOSurfaceRef)iosurface { return _shareable ? NULL : _surf; }
 - (NSUInteger)iosurfacePlane { return _plane; }
-- (MTLStorageMode)storageMode { NVMTLTexture *r = _parent ? _parent : self; if (r->_shareable) return MTLStorageModePrivate;
+// A new IOSurface wrapper can share the GPU backing of another descriptor.
+// Real texture views inherit the options of the wrapper they were made from.
+static NVMTLTexture *nvmtl_texture_options_owner(NVMTLTexture *t) {
+    if (!t->_surf) return t->_parent ?: t;
+    while (t->_viewParent) t = t->_viewParent;
+    return t;
+}
+- (MTLStorageMode)storageMode { NVMTLTexture *r = nvmtl_texture_options_owner(self); if (r->_shareable) return MTLStorageModePrivate;
     NVMTLHeap *hp = r->_heap ? r->_heap : r->_subHeap; return hp ? hp->_storage : (MTLStorageMode)((r->_ropt >> MTLResourceStorageModeShift) & 0xF); }
-- (BOOL)isFramebufferOnly { NVMTLTexture *r = _parent ? _parent : self; return r->_fbo; }
+- (BOOL)isFramebufferOnly { NVMTLTexture *r = nvmtl_texture_options_owner(self); return r->_fbo; }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
-- (MTLCPUCacheMode)cpuCacheMode { NVMTLTexture *r = _parent ? _parent : self; return nvmtl_res_cache(r->_heap ? r->_heap : r->_subHeap, r->_ropt); }
-- (MTLHazardTrackingMode)hazardTrackingMode { NVMTLTexture *r = _parent ? _parent : self; return nvmtl_res_hazard(r->_heap ? r->_heap : r->_subHeap, r->_ropt); }
+- (MTLCPUCacheMode)cpuCacheMode { NVMTLTexture *r = nvmtl_texture_options_owner(self); return nvmtl_res_cache(r->_heap ? r->_heap : r->_subHeap, r->_ropt); }
+- (MTLHazardTrackingMode)hazardTrackingMode { NVMTLTexture *r = nvmtl_texture_options_owner(self); return nvmtl_res_hazard(r->_heap ? r->_heap : r->_subHeap, r->_ropt); }
 - (MTLResourceOptions)resourceOptions { return ((MTLResourceOptions)[self storageMode] << MTLResourceStorageModeShift) | (MTLResourceOptions)[self cpuCacheMode]
                                             | ((MTLResourceOptions)[self hazardTrackingMode] << MTLResourceHazardTrackingModeShift); }
 - (BOOL)isAliasable { @synchronized (self) { return _aliased; } }
@@ -4089,6 +4107,9 @@ static inline int nvmtl_hz_untracked_buf(NVMTLBuffer *b) {
 static inline int nvmtl_hz_untracked_tex(NVMTLTexture *t) {
     if (!t) return 0;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
+    // Private surface aliases may have different hazard modes. A shared
+    // allocation must keep barriers for its tracked users.
+    if (r->_surf && !r->_vramOn) return 0;
     const uint8_t v = r->_i.hz_ut;
     if (__builtin_expect(v != 0, 1)) return v == 2;
     if (nvmtl_hz_mode() <= 0) return 0;

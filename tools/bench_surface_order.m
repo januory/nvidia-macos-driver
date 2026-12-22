@@ -21,11 +21,32 @@ int main(int argc,char **argv){@autoreleasepool{
  IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth:@64,(id)kIOSurfaceHeight:@64,(id)kIOSurfaceBytesPerElement:@4,(id)kIOSurfacePixelFormat:@((uint32_t)'BGRA')});
  IOSurfaceLock(s,0,NULL);memset(IOSurfaceGetBaseAddress(s),0,IOSurfaceGetAllocSize(s));IOSurfaceUnlock(s,0,NULL);
  MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+ // NVMTL_WS_PRIVATE_NEW=read: create both wrappers before the writer has a
+ // current VRAM tag. Exercise both creation orders and distinct cache modes.
+ BOOL readerFirst=!strcmp(mode,"alias_read_first");
+ BOOL sameRead=readerFirst||!strcmp(mode,"alias_read_same");
+ id<MTLTexture>earlyReader=nil;
+ if(readerFirst){
+  td.usage=MTLTextureUsageShaderRead;
+  earlyReader=[d newTextureWithDescriptor:td iosurface:s plane:0];if(!earlyReader)return 8;
+  td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+  td.cpuCacheMode=MTLCPUCacheModeWriteCombined;
+ }
  id<MTLTexture>t=!strcmp(mode,"private") ? [d newTextureWithDescriptor:td] : [d newTextureWithDescriptor:td iosurface:s plane:0];if(!t)return 2;
+ if(readerFirst){
+  id<MTLTexture>view=[t newTextureViewWithPixelFormat:td.pixelFormat];
+  if(!view||view.cpuCacheMode!=td.cpuCacheMode||t.cpuCacheMode!=td.cpuCacheMode||earlyReader.cpuCacheMode!=MTLCPUCacheModeDefaultCache)return 9;
+ }else if(sameRead){@autoreleasepool{
+   // Dropping a newer writer must leave the original family wrapper visible.
+   id<MTLTexture>extra=[d newTextureWithDescriptor:td iosurface:s plane:0];if(!extra)return 7;
+  }
+  td.usage=MTLTextureUsageShaderRead;
+  earlyReader=[d newTextureWithDescriptor:td iosurface:s plane:0];if(!earlyReader)return 8;
+ }
  MTLRenderPassDescriptor*p=[MTLRenderPassDescriptor renderPassDescriptor];p.colorAttachments[0].texture=t;p.colorAttachments[0].loadAction=MTLLoadActionClear;p.colorAttachments[0].storeAction=MTLStoreActionStore;p.colorAttachments[0].clearColor=MTLClearColorMake(1,0.5,0,1);
  BOOL cross=!strcmp(mode,"cross");id<MTLSharedEvent>event=cross?[d newSharedEvent]:nil;if(cross&&!event)return 6;
  id<MTLCommandBuffer>a=[q commandBuffer];id<MTLRenderCommandEncoder>e=[a renderCommandEncoderWithDescriptor:p];[e endEncoding];if(cross)[a encodeSignalEvent:event value:1];
- BOOL same=!strcmp(mode,"same"), abandoned=!strcmp(mode,"abandoned"), cpu=!strcmp(mode,"cpu");
+ BOOL same=sameRead||!strcmp(mode,"same"), abandoned=!strcmp(mode,"abandoned"), cpu=!strcmp(mode,"cpu");
  if(!same&&!abandoned)[a commit];
  if(!strcmp(mode,"wait")||cpu)[a waitUntilCompleted];
  unsigned char expected[4]={0,128,255,255};
@@ -36,6 +57,7 @@ int main(int argc,char **argv){@autoreleasepool{
  }
  if(!strcmp(mode,"alias_read"))td.usage=MTLTextureUsageShaderRead;
  id<MTLTexture>readTexture=(!strcmp(mode,"alias")||!strcmp(mode,"alias_read")||!strcmp(mode,"partial_alias"))?[d newTextureWithDescriptor:td iosurface:s plane:0]:t;
+ if(sameRead)readTexture=earlyReader;
  id<MTLBuffer>b=[d newBufferWithLength:64*64*4 options:MTLResourceStorageModeShared];
  id<MTLCommandQueue>rq=cross?[d newCommandQueue]:q;
  id<MTLCommandBuffer>c=same?a:[rq commandBuffer];if(cross)[c encodeWaitForEvent:event value:1];id<MTLBlitCommandEncoder>bl=[c blitCommandEncoder];

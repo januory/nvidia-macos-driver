@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <notify.h>
 #include <dispatch/dispatch.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
@@ -1870,7 +1871,24 @@ static int  vpool_on(void);
 static void pool_buffer_release(nvk_buffer *b);
 static int  private_pool_on(void);
 static int  private_pool_buffer_create(size_t size, nvk_buffer *out);
-static int  image_pool_bind(nvk_image *out);
+enum { IMAGE_POOL_OFF, IMAGE_POOL_ALL, IMAGE_POOL_COMPOSITOR };
+static int image_pool_mode(void)
+{
+    static _Atomic int cached = -1;
+    int mode = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (mode < 0) {
+        const char *e = getenv("NVMTL_IMAGE_POOL");
+        const char *me = getprogname();
+        mode = IMAGE_POOL_OFF;
+        if (e) mode = e[0] == '1' ? IMAGE_POOL_ALL : IMAGE_POOL_OFF;
+        else if (me && !strcmp(me, "WindowServer") && nvmtl_vk_vendor() == 0x10de)
+            mode = IMAGE_POOL_COMPOSITOR;
+        atomic_store_explicit(&cached, mode, memory_order_relaxed);
+    }
+    return mode;
+}
+static int image_pool_bind(nvk_image *out, const VkMemoryRequirements *mr, int mode);
+static int compositor_pool_trim(void);
 static void image_pool_release(nvk_image *out);
 static int nvmtl_vk_vram_heap_index(void)
 {
@@ -2617,6 +2635,8 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 {
     uint64_t fv = 0, bd = 0, us = 0; int ms = 0;
     int gate = nvmtl_vk_vram_wall0(want, &fv, &bd, &us, &ms);
+    if (gate && ms && image_pool_mode() == IMAGE_POOL_COMPOSITOR && compositor_pool_trim())
+        gate = nvmtl_vk_vram_wall0(want, &fv, &bd, &us, &ms);
     // Refresh after giving back cached memory. NVK can lower this process's
     // budget as its usage falls, so a small second trim can close the gap.
     for (unsigned pass = 0; gate && ms && !t_in_reclaim && pass < 2; pass++) {
@@ -3017,20 +3037,20 @@ int nvmtl_vk_image_create_ms_storage(uint32_t w, uint32_t h, uint32_t vkfmt, uin
     t_ms_storage = 0;
     return r;
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int compress, nvk_image *out);
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvmtl_image_hint hint, nvk_image *out);
 static int nvmtl_vk_image_create_typed_options(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
                                               uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers,
-                                              int compress, nvk_image *out)
+                                              nvmtl_image_hint hint, nvk_image *out)
 {
     nvk_image pending = {0};
-    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, compress, &pending);
+    int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, hint, &pending);
     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
     else { nvmtl_commit_image(&pending); *out = pending; }
     return result;
 }
 int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
 {
-    return nvmtl_vk_image_create_typed_options(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, 0, out);
+    return nvmtl_vk_image_create_typed_options(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, NVMTL_IMAGE_DEFAULT, out);
 }
 // The a8 flag of a pixel format selects a fixed swizzle of its view: 1 = A8Unorm (alpha in the red lane), 2 = Apple's private
 // ARGB8 format 84 (Apple's GL asks for it for GL_BGRA + GL_UNSIGNED_INT_8_8_8_8 uploads: bytes A,R,G,B, stored as RGBA8,
@@ -3041,7 +3061,7 @@ static VkComponentMapping nvmtl_a8_mapping(int a8)
     if (a8 == 2) return (VkComponentMapping){ VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R };
     return (VkComponentMapping){ 0, 0, 0, 0 };
 }
-static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int compress, nvk_image *out)
+static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvmtl_image_hint hint, nvk_image *out)
 {
     if (!layers || (mtl_type < 2 && h != 1) || mtl_type == 4 || mtl_type > 7
         || ((mtl_type == 0 || mtl_type == 2) && layers != 1) || (mtl_type == 5 && layers != 6) || (mtl_type == 6 && layers % 6)) {
@@ -3066,16 +3086,23 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage");
     VkMemoryRequirements mr;
     VkImage dedicated = VK_NULL_HANDLE;
-    if (compress && mips == 1 && !viewStorage && (mtl_type != 7 || storage) && nvmtl_vk_vendor() == 0x10de
-        && pvkGetImageMemoryRequirements2) {
+    int pool = image_pool_mode();
+    if (pool == IMAGE_POOL_COMPOSITOR && (hint != NVMTL_IMAGE_MIP_TARGET || out->bw > 1 || a8 || viewStorage)) pool = IMAGE_POOL_OFF;
+    const int try_compression = hint == NVMTL_IMAGE_TRY_COMPRESSION && mips == 1 && !viewStorage &&
+                                (mtl_type != 7 || storage) && nvmtl_vk_vendor() == 0x10de;
+    if ((pool || try_compression) && pvkGetImageMemoryRequirements2) {
         VkMemoryDedicatedRequirements choice = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, NULL, 0, 0 };
         VkMemoryRequirements2 req = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &choice, {0} };
         VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, out->img };
         pvkGetImageMemoryRequirements2(g_dev, &info, &req);
         mr = req.memoryRequirements;
-        if (choice.prefersDedicatedAllocation && mr.size >= (2ull << 20)) dedicated = out->img;
-    } else pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
-    if (image_pool_bind(out)) {
+        if (try_compression && choice.prefersDedicatedAllocation && mr.size >= (2ull << 20)) dedicated = out->img;
+        if (choice.requiresDedicatedAllocation) pool = IMAGE_POOL_OFF;
+    } else {
+        pool = IMAGE_POOL_OFF;
+        pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
+    }
+    if (!pool || image_pool_bind(out, &mr, pool)) {
         // Let ordinary textures exert pressure when they are used. A new image could be a
         // temporary or never used, and allocating one should not evict the active working set.
         const int evict = out->vfl || a8 == 2;
@@ -9280,6 +9307,10 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
 void nvmtl_vk_image_destroy(nvk_image *i)
 {
     if (g_state != 1 || !i || !i->img) return;
+    // The owner can drop its imported pages as soon as this returns. Drain
+    // before enqueueing an image that its own upload could otherwise reap.
+    nvmtl_vk_image_upload_barrier(i);
+    if (g_state != 1) return;
     g_img_gone++;
     pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, i->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
     pthread_mutex_lock(&g_fx_lock);
@@ -9305,7 +9336,6 @@ static void nvmtl_vk_image_destroy_now(nvk_image *i)
 {
     if (i->sparse) { free(i->sparse); i->sparse = NULL; }
     if (!i->img) { if (i->view) { nvmtl_vw_note_died(i->view); pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL); i->view = NULL; } return; }   // a view held by the grace (texel entries: nvmtl_image_grace_reap)
-    nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
     if (i->view) { nvmtl_vw_note_died(i->view); pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL); }
     nvmtl_dlss_views_drop((VkImage)i->img);   // DLSS's own views of this image go with it
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
@@ -9653,7 +9683,8 @@ static void nvmtl_copy_from_surface(void *dst, const void *src, size_t n)
 // WindowServer lets go of a client's surface after each frame, so for a large window most of that copy is page faults:
 // a full-screen 4K Safari window took ~20 ms per upload against ~7 ms for a 3200x1800 one. Importing the locked pages as
 // host memory (VK_EXT_external_memory_host) lets the copy engine read them, and the CPU never touches them (~8 ms at 4K).
-// The caller holds the surface lock across the call, and the import is released before it returns.
+// The caller holds the surface lock across the call. A deferred copy also
+// claims a use of the surface so its producer pool cannot recycle it early.
 // Non-zero when the pages cannot be imported (block-compressed format, base or length not a multiple of the import
 // alignment, no host import on this device); the caller then uses nvmtl_vk_image_write.
 // Imported surface pages for the host copies below. With a cache (the texture's own), the import is made once and
@@ -9680,7 +9711,8 @@ void nvmtl_vk_host_pages_drop(nvk_buffer *cache)
 // the caller keeps in the surface, and by the address the pages are mapped at; it outlives its last user by two seconds.
 // OFF by default until it has been measured with screen capture running.
 #include "nvmtl_import_cache.h"
-static nvmtl_ic g_hp_ic;
+static nvmtl_ic_slot g_hp_slots[NVMTL_IC_SLOTS];
+static nvmtl_ic g_hp_ic = NVMTL_IC_INIT(g_hp_slots);
 static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread struct { int set; uint32_t sid; uint64_t cookie; } t_hp_key;
 static __thread void *t_hp_leased;   // the buffer pointer of the lease this thread's current copy holds, else NULL
@@ -9768,33 +9800,107 @@ static int nvmtl_copy_into_multisample(const char *who, const nvk_image *img)
     if (atomic_fetch_add(&said, 1) < 8) nvlog("%s: %ux%u image has %u samples - a buffer is not copied into a multisample image, refused", who, img->w, img->h, img->samples);
     return 1;
 }
-int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache)
+// A staging upload owns its buffer until the image consumes its token.
+// An imported upload also pins a producer's surface and the command lifetime
+// registry. Retire it on a worker even if the image is only ever sampled.
+typedef struct nvmtl_asyncup {
+    nvmtl_inflight infl;
+    nvk_buffer stage;
+    nvk_cmdbuf cb;
+    dispatch_group_t host_done;
+} nvmtl_asyncup;
+static void nvmtl_asyncup_store(nvk_image *img, uint64_t token);
+// NVMTL_WS_DEFER defaults to WindowServer only. Use 0 to disable or all to test in other processes.
+static dispatch_queue_t nvws_defer_queue(void)
+{
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_WS_DEFER"), *me = getprogname();
+        if ((e && !strcmp(e, "all")) || ((!e || e[0] != '0') && me && !strcmp(me, "WindowServer"))) {
+            queue = dispatch_queue_create("com.nullmoth.nvmtl.surface_upload", DISPATCH_QUEUE_SERIAL);
+            if (queue) nvlog("vk: WindowServer imported-page surface uploads deferred (NVMTL_WS_DEFER=%s)", e ?: "default");
+        }
+    });
+    return queue;
+}
+static void nvws_release_lease(nvk_buffer *hb)
+{
+    unsigned char gone[NVMTL_IC_PAYLOAD];
+    pthread_mutex_lock(&g_hp_lock);
+    const int r = nvmtl_ic_release(&g_hp_ic, (uintptr_t)hb->buf, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gone);
+    pthread_mutex_unlock(&g_hp_lock);
+    if (r == 2) { nvk_buffer b; memcpy(&b, gone, sizeof b); nvmtl_vk_buffer_destroy(&b); }
+    else if (r == 0) nvmtl_vk_buffer_destroy(hb);   // the table no longer knew it: ours to free, like nvmtl_host_pages_done
+    memset(hb, 0, sizeof *hb);
+}
+int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache,
+                              IOSurfaceRef surface)
 {
     if (nvmtl_copy_into_multisample("image_write_host", img)) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     // bufferRowLength counts texels, so the row pitch has to be a whole number of them
     if (img->bw > 1 || img->bh > 1 || !row_bytes || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
-    if (g_host_align) bytes = (bytes + g_host_align - 1) & ~(g_host_align - 1);
-    if ((size_t)img->h * row_bytes > bytes) return -1;
+    // As on readback, never round the import past the surface allocation.
+    if (g_host_align) bytes &= ~(g_host_align - 1);
+    if (!img->h || img->h > bytes / row_bytes) return -1;
+    const size_t span = (size_t)img->h * row_bytes;
+    nvmtl_vk_image_upload_barrier(img);
+    // A family import is visible to other wrappers and processes as soon as
+    // SurfaceIn publishes its VRAM tag. Their waits cannot see our image token.
+    const int exclusive = !img->sparse && (!img->placed || img->pool);
+    dispatch_queue_t queue = surface && exclusive && span >= (2u << 20) ? nvws_defer_queue() : NULL;
+    nvmtl_asyncup *au = queue ? calloc(1, sizeof *au) : NULL;
     nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, bytes, &tmp);
-    if (!hp) return -1;
+    if (!hp) { free(au); return -1; }
     nvk_buffer hb = *hp;
-    nvk_cmdbuf c;
-    if (nvmtl_vk_cmd_begin(q, &c)) { nvmtl_host_pages_done(cache, hp); return -1; }
+    const int hp_cache = (hp == cache);   // texture-owned cache: stays with the texture, nothing to release here
+    const int hp_lease = (!hp_cache && t_hp_leased && t_hp_leased == hb.buf);
+    nvk_cmdbuf c, *cp = au ? &au->cb : &c;
+    if (nvmtl_vk_cmd_begin(q, cp)) { free(au); nvmtl_host_pages_done(cache, hp); return -1; }
     VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
-    VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, nvmtl_surfin_ordered_on() ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+    VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, nvmtl_surfin_ordered_on() ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
-    pvkCmdPipelineBarrier(c.cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+    pvkCmdPipelineBarrier(cp->cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
     VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-    pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hb.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    pvkCmdCopyBufferToImage(cp->cb, (VkBuffer)hb.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
-    pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
+    pvkCmdPipelineBarrier(cp->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload (imported pages)");
+    if (au) {
+        // Only the copy belongs to this submission. Leave unrelated managed
+        // uploads and fills for their normal consumer's prologue.
+        IOSurfaceIncrementUseCount(surface);
+        const int skip = t_pre_skip;
+        t_pre_skip = 1;
+        const int rc = nvmtl_vk_submit_begin_at(cp, &au->infl, "surface upload (imported pages, deferred)");
+        t_pre_skip = skip;
+        if (rc) {
+            IOSurfaceDecrementUseCount(surface);
+            free(au);
+            nvmtl_host_pages_done(cache, hp);
+            return rc;
+        }
+        if (hp_lease) t_hp_leased = NULL;
+        if (!hp_cache) au->stage = hb;  // temporary imports must survive even with buffer grace disabled
+        CFRetain(surface);
+        au->host_done = dispatch_group_create();
+        dispatch_group_async(au->host_done, queue, ^{
+            if (!nvmtl_vk_submit_finish(&au->infl)) {
+                if (hp_lease) nvws_release_lease(&au->stage);
+                else if (!hp_cache) nvmtl_vk_buffer_destroy(&au->stage);
+            }
+            IOSurfaceDecrementUseCount(surface);
+            CFRelease(surface);
+        });
+        nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
+        return 0;
+    }
+    const int rc = nvmtl_vk_submit_wait_at(cp, "surface upload (imported pages)");
     nvmtl_host_pages_done(cache, hp);
     return rc;
 }
@@ -9825,6 +9931,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
         g_up_force_async = 0;
         return rc;
     }
+    nvmtl_vk_image_upload_barrier(img);
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
@@ -9998,8 +10105,7 @@ int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img, int storag
 // waited, staging freed) before anything overwrites, reads back or frees that image's memory -- see
 // plugin/nvmtl_tex_upload.h for the invariants (unit-tested in tools/test_tex_upload.c). An earlier attempt
 // (community PR #96) deferred the wait without this lifetime guard and corrupted IOSurface textures that are
-// uploaded then destroyed; the guard below is what makes it safe, and it is a no-op on the synchronous path
-// because up_token is only ever set here.
+// uploaded then destroyed. Imported-page uploads share this guard with staged uploads.
 static int nvmtl_async_tex_upload(void)
 {
     static int on = -1;
@@ -10010,39 +10116,61 @@ static int nvmtl_async_tex_upload(void)
     }
     return on;
 }
-typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; } nvmtl_asyncup;
+// A consumer must be able to join the same deferred fence as another
+// consumer. Keep the token visible until the worker has finished, without
+// holding the mutex while waiting on this or any unrelated image.
 static pthread_mutex_t g_asyncup_mutex = PTHREAD_MUTEX_INITIALIZER;
-// Atomically read and clear an image's pending async-upload handle (the consume/finish-first decision).
-static uint64_t nvmtl_asyncup_take(nvk_image *img)
+static void nvmtl_asyncup_finish(uint64_t token)
 {
-    if (!img) return 0;
+    nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
+    if (!au) return;
+    if (au->host_done) {
+        dispatch_group_wait(au->host_done, DISPATCH_TIME_FOREVER);
+#if !OS_OBJECT_USE_OBJC
+        dispatch_release(au->host_done);
+#endif
+        au->host_done = NULL;
+    } else {
+        nvmtl_vk_submit_finish(&au->infl);
+        nvmtl_vk_buffer_destroy(&au->stage);
+    }
+    free(au);
+}
+void nvmtl_vk_image_upload_barrier(nvk_image *img)
+{
+    if (!img || !__atomic_load_n(&img->up_token, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_asyncup_mutex);
-    nvmtl_up_state s = { img->up_token };
-    const uint64_t token = nvmtl_up_before_consume(&s);
-    img->up_token = 0;
-    pthread_mutex_unlock(&g_asyncup_mutex);
-    return token;
+    for (;;) {
+        nvmtl_up_state state = { __atomic_load_n(&img->up_token, __ATOMIC_RELAXED) };
+        const uint64_t token = nvmtl_up_before_consume(&state);
+        nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
+        dispatch_group_t done = au ? au->host_done : NULL;
+        if (!done || !dispatch_group_wait(done, DISPATCH_TIME_NOW)) {
+            __atomic_store_n(&img->up_token, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_asyncup_mutex);
+            nvmtl_asyncup_finish(token);
+            return;
+        }
+#if !OS_OBJECT_USE_OBJC
+        dispatch_retain(done);
+#endif
+        pthread_mutex_unlock(&g_asyncup_mutex);
+        dispatch_group_wait(done, DISPATCH_TIME_FOREVER);
+#if !OS_OBJECT_USE_OBJC
+        dispatch_release(done);
+#endif
+        pthread_mutex_lock(&g_asyncup_mutex);
+    }
 }
 static void nvmtl_asyncup_store(nvk_image *img, uint64_t token)
 {
     pthread_mutex_lock(&g_asyncup_mutex);
-    nvmtl_up_state s = { img->up_token };
-    nvmtl_up_set(&s, token);
-    img->up_token = s.infl;
+    const uint64_t previous = __atomic_exchange_n(&img->up_token, token, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(&g_asyncup_mutex);
+    // Concurrent uploads to distinct subresources can both have observed an
+    // empty slot at entry. The older handle still owns its fence and buffer.
+    nvmtl_asyncup_finish(previous);
 }
-// Finish (fence-wait) and free a handle taken from an image. Called OUTSIDE the lock so one image's wait
-// never blocks uploads to another; a no-op on 0 (which is every call on the synchronous path).
-static void nvmtl_asyncup_finish(uint64_t token)
-{
-    if (!token) return;
-    nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
-    nvmtl_vk_submit_finish(&au->infl);
-    nvmtl_vk_buffer_destroy(&au->stage);
-    free(au);
-}
-// Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
-void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
 
 int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)
@@ -10062,11 +10190,11 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     // A placement or buffer alias can share bytes with a pending managed upload or zero fill. Keep
     // the normal presubmit ordering there. Pool reservations own their range until image destruction.
     const int exclusive_backing = !img->sparse && (!img->placed || img->pool);
-    nvmtl_up_state upst = { img->up_token };
+    nvmtl_up_state upst = { __atomic_load_n(&img->up_token, __ATOMIC_ACQUIRE) };
     uint64_t finish_first = 0;
     const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async,
                                                         exclusive_backing, &finish_first);
-    if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
+    if (finish_first) nvmtl_vk_image_upload_barrier(img);
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
@@ -11818,6 +11946,7 @@ static int pool_block_take(pool_block *blk, size_t len, size_t *off)
 }
 static void pool_block_give(pool_block *blk, size_t off, size_t len)
 {
+    if (!blk->nlive) { blk->used = 0; blk->nfr = 0; return; }
     if (off + len == blk->used) { blk->used = off; }
     else {
         for (uint32_t i = 0; i < blk->nfr; i++) {
@@ -11827,7 +11956,6 @@ static void pool_block_give(pool_block *blk, size_t off, size_t len)
         if (blk->nfr == blk->cfr) { uint32_t c = blk->cfr ? blk->cfr * 2 : 64; pool_range *n = realloc(blk->fr, c * sizeof *n); if (!n) return; blk->fr = n; blk->cfr = c; }
         blk->fr[blk->nfr].off = off; blk->fr[blk->nfr].len = len; blk->nfr++;
     }
-    if (!blk->nlive) { blk->used = 0; blk->nfr = 0; }
 }
 static int vpool_on(void)
 {
@@ -11981,25 +12109,72 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
     g_buf_made++;
     return 0;
 }
-/* NVMTL_IMAGE_POOL=1: ordinary optimal colour images of up to NVMTL_POOL_MAX bytes share VRAM blocks of their own, the
-   same way. External, linear, placed and dedicated images keep their paths. Returns -1 when the image is to be bound the
-   usual way. */
-static int image_pool_bind(nvk_image *out)
+// Core Animation repeatedly creates private mip chains for backdrop blur. Limit
+// automatic pooling to one image-only allocation. It has the same undefined
+// initial contents as an ordinary optimal image and needs no MTLHeap fill.
+static uint64_t g_compositor_retry_ns;  // protected by g_pool_lock
+static pool_block *compositor_pool_take(uint32_t bits, size_t reserved, size_t *off)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_IMAGE_POOL"); on = e && e[0] == '1';
-        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=1)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20); }
-    if (!on) return -1;
-    VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-    VkMemoryRequirements2 requirements = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated };
-    VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, (VkImage)out->img };
-    pvkGetImageMemoryRequirements2(g_dev, &info, &requirements);
-    const VkMemoryRequirements *mr = &requirements.memoryRequirements;
-    if (dedicated.requiresDedicatedAllocation || mr->size > NVMTL_POOL_MAX) return -1;
+    static int creating;
+    pthread_mutex_lock(&g_pool_lock);
+    pool_block *blk = g_image_pool;
+    if (!blk && !creating && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= g_compositor_retry_ns) {
+        // A concurrent creator can use the ordinary path while the driver
+        // allocates. Never hold the pool lock across a budget query or RM.
+        creating = 1;
+        pthread_mutex_unlock(&g_pool_lock);
+        const int mt = memtype(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        int measured = 0;
+        if (mt >= 0 && !nvmtl_vk_vram_wall0(NVMTL_POOL_BLOCK, NULL, NULL, NULL, &measured) && measured) {
+            VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, NVMTL_POOL_BLOCK, (uint32_t)mt };
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            blk = calloc(1, sizeof *blk);
+            if (blk && pvkAllocateMemory(g_dev, &mai, NULL, &mem) == VK_SUCCESS) {
+                blk->heap = (nvk_heap){ .mem = mem, .memtype = (uint32_t)mt, .size = NVMTL_POOL_BLOCK };
+                blk->vram = 3;
+                g_alloc_bytes += NVMTL_POOL_BLOCK;
+                nvmtl_vk_budget_charge(NVMTL_POOL_BLOCK);
+            } else { free(blk); blk = NULL; }
+        }
+        pthread_mutex_lock(&g_pool_lock);
+        creating = 0;
+        if (blk) { g_image_pool = blk; g_pool_blocks++; }
+        else g_compositor_retry_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ull;
+    }
+    if (blk && (bits & (1u << blk->heap.memtype)) && pool_block_take(blk, reserved, off)) {
+        blk->nlive++; g_pool_live++; g_pool_bytes += reserved;
+    } else blk = NULL;
+    pthread_mutex_unlock(&g_pool_lock);
+    return blk;
+}
+
+// Detach only an idle block. The last range returns after image destruction.
+static int compositor_pool_trim(void)
+{
+    if (pthread_mutex_trylock(&g_pool_lock)) return 0;
+    pool_block *blk = g_image_pool;
+    if (blk && !blk->nlive) {
+        g_image_pool = NULL; g_pool_blocks--;
+        // Give the requesting allocation time to consume the freed budget.
+        g_compositor_retry_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ull;
+    }
+    else blk = NULL;
+    pthread_mutex_unlock(&g_pool_lock);
+    if (!blk) return 0;
+    nvmtl_vk_heap_destroy(&blk->heap);
+    free(blk->fr); free(blk);
+    return 1;
+}
+
+static int image_pool_bind(nvk_image *out, const VkMemoryRequirements *mr, int mode)
+{
+    const int compositor = mode == IMAGE_POOL_COMPOSITOR;
+    if (mr->size > (compositor ? NVMTL_POOL_BLOCK / 4 : NVMTL_POOL_MAX)) return -1;
     const size_t alignment = mr->alignment ? (size_t)mr->alignment : 1;
     if (mr->size > SIZE_MAX - (alignment - 1) || (size_t)mr->size + alignment - 1 > NVMTL_POOL_BLOCK) return -1;
     const size_t reserved = (size_t)mr->size + alignment - 1; size_t off = 0;
-    pool_block *blk = pool_take_vram(3, mr->memoryTypeBits, reserved, &off, "optimal image");
+    pool_block *blk = compositor ? compositor_pool_take(mr->memoryTypeBits, reserved, &off)
+                                 : pool_take_vram(3, mr->memoryTypeBits, reserved, &off, "optimal image");
     if (!blk) return -1;
     const size_t bound = (off + alignment - 1) / alignment * alignment;
     if (pvkBindImageMemory(g_dev, (VkImage)out->img, (VkDeviceMemory)blk->heap.mem, bound) != VK_SUCCESS) {

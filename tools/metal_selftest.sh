@@ -24,6 +24,8 @@ CHECKS=(
 "surface-order cross|bench_surface_order.m|cross|120"
 "surface-order alias|bench_surface_order.m|alias|120"
 "surface-order alias_read|bench_surface_order.m|alias_read|120"
+"surface-order alias_read_same|bench_surface_order.m|alias_read_same|120"
+"surface-order alias_read_first|bench_surface_order.m|alias_read_first|120"
 "surface-order partial|bench_surface_order.m|partial|120"
 "surface-order partial_alias|bench_surface_order.m|partial_alias|120"
 "surface-order abandoned|bench_surface_order.m|abandoned|120"
@@ -98,8 +100,13 @@ for c in "${CHECKS[@]}"; do
   fi
   if [ -n "${SELFTEST_MAX:-}" ] && [ "$secs" -gt "$SELFTEST_MAX" ]; then secs=$SELFTEST_MAX; fi
   start=$(date +%s)
-  # shellcheck disable=SC2086
-  run_limited "$secs" "$bin" $args
+  case "$args" in
+    alias_read_same|alias_read_first)
+      run_limited "$secs" env NVMTL_PROCESS_ENV=1 NVMTL_WS_PRIVATE_NEW=read "$bin" "$args" ;;
+    *)
+      # shellcheck disable=SC2086
+      run_limited "$secs" "$bin" $args ;;
+  esac
   rc=$?
   took=$(( $(date +%s) - start ))
   ran=$((ran + 1))

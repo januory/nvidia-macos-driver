@@ -17,6 +17,9 @@ static inline int nvmtl_schedule_is_chromium_family(const char *process)
 static inline int nvmtl_schedule_after_mode(const char *setting, const char *process)
 {
     if (setting && setting[0] >= '0' && setting[0] <= '3' && !setting[1]) return setting[0] - '0';
+    /* QuartzCore flushes the login snapshot with commitAndWaitUntilSubmitted. The exporter can read the
+       single-plane IOSurface immediately, before even a shared VRAM write has been marked current. */
+    if (process && !strcmp(process, "WallpaperImageExtension")) return 1;
     return nvmtl_schedule_is_chromium_family(process) ? 1 : 3;
 }
 #endif

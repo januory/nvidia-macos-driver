@@ -3,7 +3,8 @@
 
 A spindump of WindowServer while a video played had 73 of its 125 kernel-call samples in nvmtlSubmitWithEvents >
 nvmtl_vk_surface_mark_newest > nvRmApiSurfShare: the commit marked a surface's VRAM newest for every part of the command
-buffer that wrote it and for every texture wrapping it, each mark an ioctl that takes the accelerator lock. The production
+buffer that wrote it and for every texture wrapping it, each mark an ioctl that takes the accelerator lock. The mark is a
+try: an answer of 1 (the lock was taken) leaves the surface out of dirtied, like a refusal. The production
 loop from nvmtl_ws_mark_pending (plugin/NVMTLEventSync.m) runs here on stand-in parts and textures with the kernel call
 counted. An optional argument checks another NVMTLEventSync.m (the 2.9 one marks once per texture per part and fails the
 first arm)."""
@@ -24,15 +25,16 @@ fixture = r'''
 #include <stdio.h>
 typedef struct { uint32_t id; } Surf;
 static uint32_t IOSurfaceGetID(Surf *s) { return s->id; }
-static unsigned calls, errors, checks; static int refuse_id;
-static int nvmtl_vk_surface_dirty(uint32_t sid, uint32_t plane) { calls++; return (int)sid == refuse_id ? -1 : 0; }
+static unsigned calls, errors, checks; static int refuse_id, busy_id;
+// the loop asks with the try: 0 marked, 1 the accelerator lock was taken, -1 refused
+static int nvmtl_vk_surface_dirty_try(uint32_t sid, uint32_t plane) { calls++; return (int)sid == busy_id ? 1 : (int)sid == refuse_id ? -1 : 0; }
 @interface NVMTLTexture : NSObject { @public Surf *_surf; BOOL _vramOn; NSUInteger _plane; } @end
 @implementation NVMTLTexture @end
 @interface NVMTLSubmissionPart : NSObject { @public NSSet *surfaces; } @end
 @implementation NVMTLSubmissionPart @end
 @interface Holds : NSObject { @public BOOL early; NSSet *dirtied; } @end
 @implementation Holds @end
-@interface CB : NSObject { @public NSMutableArray *_parts; } @end
+@interface CB : NSObject { @public NSMutableArray *_parts; BOOL _scheduleAfterPublish; } @end
 @implementation CB @end
 static void check(int ok, const char *name) { checks++; printf("%s %s\n", ok ? "ok  " : "FAIL", name); if (!ok) errors++; }
 static void run(CB *cb, Holds *holds) {
@@ -49,15 +51,24 @@ int main(void) { @autoreleasepool {
     [cb->_parts addObject:[NSNull null]];
     Holds *h = [Holds new]; h->early = YES;
     run(cb, h);
+    check(!cb->_scheduleAfterPublish, "successful early marks allow scheduling before completion");
     check(calls == 3, "4 parts x 4 VRAM textures over 3 surface planes: 3 kernel marks, not 16");
     check([h->dirtied containsObject:v0] && [h->dirtied containsObject:v0view] && [h->dirtied containsObject:v1] && [h->dirtied containsObject:d],
           "every texture of a marked plane is still recorded as dirtied (its completion re-mark is a try)");
     check(![h->dirtied containsObject:off], "a texture without shared VRAM is neither marked nor recorded");
     calls = 0; refuse_id = 7; h = [Holds new]; h->early = YES;
     run(cb, h);
+    check(cb->_scheduleAfterPublish, "a refused first mark delays scheduling until publication");
     check(calls == 3 && ![h->dirtied containsObject:v0] && ![h->dirtied containsObject:v0view] && ![h->dirtied containsObject:v1],
           "a refused mark is asked once and its textures are not recorded as dirtied (they take the copy-out)");
     check([h->dirtied containsObject:d], "negative control: another surface in the same command buffer is still marked");
+    calls = 0; refuse_id = 0; busy_id = 9; h = [Holds new]; h->early = YES;
+    cb->_scheduleAfterPublish = NO;
+    run(cb, h);
+    check(cb->_scheduleAfterPublish, "a busy first mark delays scheduling until publication");
+    check(calls == 3 && ![h->dirtied containsObject:d] && [h->dirtied containsObject:v0] && [h->dirtied containsObject:v1],
+          "a mark that found the accelerator lock taken is asked once and its textures are not recorded as dirtied (first mark after the release)");
+    busy_id = 0;
     calls = 0; refuse_id = 0;
     CB *two = [CB new]; two->_parts = [NSMutableArray arrayWithObject:cb->_parts[0]];
     run(two, [Holds new]); run(two, [Holds new]);

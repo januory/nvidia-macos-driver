@@ -186,7 +186,11 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // first found the system copy current and read zeros (black screenshots, blank Dock thumbnails, black lock screen).
 // Marked here, the lock pages the surface off, and the page-off waits for the pending mark to clear.
 // The VRAM mark takes the accelerator lock, which a page-off waiting for a pending surface holds until the completion
-// thread releases that surface. So it runs outside the class lock (the completion thread takes that one between command
+// thread releases that surface. It is a try for that reason: a wait here holds NVRM's ioctl lock, and the release the
+// page-off is waiting for is an ioctl that queues behind it, so the compositor, that release and every other process's
+// marks wait for the kernel's bound on each frame. If that try fails, a CPU lock can still see the old system copy.
+// Defer the scheduled notification for this composite until publication, including commitAndWaitUntilSubmitted.
+// It runs outside the class lock (the completion thread takes that one between command
 // buffers), and before this command buffer's own pending marks: with those in first, a page-off of a surface this
 // command buffer writes would wait for it, and it cannot complete while its commit waits here. Either way only the
 // kernel's 100 ms bound would end the wait, and the page-off would then copy unfinished pixels.
@@ -220,8 +224,9 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
                 if (!t->_surf || !t->_vramOn) continue;
                 const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
                 NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
-                if (!done) { done = @(nvmtl_vk_surface_dirty(sid, plane)); marked[key] = done; }
+                if (!done) { done = @(nvmtl_vk_surface_dirty_try(sid, plane)); marked[key] = done; }
                 if (!done.intValue) [dirtied addObject:t];
+                else cb->_scheduleAfterPublish = YES;
             }
         }
         holds->dirtied = dirtied;
@@ -409,7 +414,7 @@ static int nvmtl_skip_empty_on(void) {
     // race: frames out of order. Such a command buffer reports "scheduled" once its writes are published.
     // Chromium, Chrome and Edge hand their layers to another process from the scheduled callback, and shared family VRAM gives
     // that process no queue dependency on ours: reporting scheduled before the write is published flickered whole pages
-    // there. Those processes default to 1; all others to 3.
+    // there. Those processes and WallpaperImageExtension default to 1 (see nvmtl_schedule_policy.h).
     // NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=3 does it only for two-plane surfaces written through private images (the
     // NV12 surfaces WindowServer draws captured frames into, so it costs nothing without capture), =2 for every private one,
     // =1 for every surface write, =0 for none.

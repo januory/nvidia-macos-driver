@@ -146,6 +146,10 @@ static uint64_t begin_recording(void) {{
 }}
 
 #define MiB (UINT64_C(1) << 20)
+enum {{ IMAGE_POOL_COMPOSITOR = 2 }};
+static int pool_mode, trims;
+static int image_pool_mode(void) {{ return pool_mode; }}
+static int compositor_pool_trim(void) {{ trims++; g_used -= 32 * MiB; return 1; }}
 static int nvmtl_vk_vram_heap_index(void) {{ return 0; }}
 static uint64_t nvmtl_vk_headroom_eff(uint64_t bd, int ms) {{ (void)bd; (void)ms; return 32 * MiB; }}
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev, uint64_t *bd, uint64_t *used, int *ms) {{
@@ -344,8 +348,15 @@ int main(void) {{
     g_used = 448 * MiB;
     g_release_charge = 32 * MiB;
     unsigned freed = g_freed;
+    pool_mode = IMAGE_POOL_COMPOSITOR;
+    const int ws_gate = nvmtl_vk_vram_wall(64 * MiB, NULL, NULL, NULL, NULL, 1);
+    if (ws_gate || trims != 1 || g_bpark_n != 5 || g_freed != freed) return 1;
+    pool_mode = 0;
+    g_used = 448 * MiB;
+    /* The full heap cannot cover this request plus the guard. */
+    if (!nvmtl_vk_vram_wall(512 * MiB, NULL, NULL, NULL, NULL, 1) || g_purges || g_pages) return 1;
     const int impossible = nvmtl_vk_vram_wall(256 * MiB, NULL, NULL, NULL, NULL, 1);
-    const int retained = impossible && g_bpark_n == 5 && g_freed == freed;
+    const int retained = impossible && trims == 1 && g_bpark_n == 5 && g_freed == freed;
     g_purges = g_pages = 0;
     const int gate = nvmtl_vk_vram_wall(64 * MiB, NULL, NULL, NULL, NULL, 1);
     int admitted = !gate && g_bpark_n == 4 && g_bpark_bytes == 160 * MiB

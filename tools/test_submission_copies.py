@@ -58,6 +58,7 @@ static int nvmtl_vk_copy_buffer(void *q, Buffer *from, size_t off,
 // in events as "m<surface>:<pending>", and every VRAM mark as "d<surface>" and counted in dirtyCalls.
 static NSMutableArray *events; static unsigned dirtyCalls; static BOOL wsKernelWaits;
 static int nvmtl_vk_surface_dirty(uint32_t s,uint32_t p){(void)p;dirtyCalls++;if(events)[events addObject:[NSString stringWithFormat:@"d%u",s]];return 0;}
+static int nvmtl_vk_surface_dirty_try(uint32_t s,uint32_t p){return nvmtl_vk_surface_dirty(s,p);}
 static BOOL nvmtl_ws_kernel_waits(void){return wsKernelWaits;}
 static uint32_t nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending){if(events)[events addObject:[NSString stringWithFormat:@"m%u:%d",sid,pending]];return 0;}
 static int nvmtl_vk_accel_surface_wait(void){return getenv("KERNEL_HALF")&&!strcmp(getenv("KERNEL_HALF"),"1");}
@@ -141,7 +142,7 @@ typedef struct { int unused; } nvmtl_inflight;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied { if (events) [events addObject:[NSString stringWithFormat:@"o%d:%d",_tag,(int)dirtied]]; return YES; }
 @end
 @interface NVMTLCommandBuffer : NSObject { @public
-    BOOL _executionDone, _committed, _commitMarking, _partsRetiring; NSError *_cbError;
+    BOOL _executionDone, _committed, _commitMarking, _partsRetiring, _scheduleAfterPublish; NSError *_cbError;
     NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart;
     dispatch_group_t _aheadSubmission;
 }

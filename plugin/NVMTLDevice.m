@@ -875,6 +875,15 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
     if (!said++) nvlog("working set: answered %lld MB instead of %llu MB while ray tracing is available (NVMTL_WS_RT_GATE_MB)", floor_mb, (unsigned long long)(ws >> 20));
     return (uint64_t)floor_mb << 20;
 }
+// One strongly kept WindowServer private-image backing (NVMTL_WS_PRIVATE_KEEP_MB, see nvmtl_ws_private_mode).
+@interface NVMTLWskEntry : NSObject {
+  @public
+    NVMTLTexture *backing;
+    uint64_t lastNs, bytes;
+}
+@end
+@implementation NVMTLWskEntry
+@end
 @implementation NVMTLDevice
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes, supportsPlacementSparse;
 + (void)load {
@@ -1458,7 +1467,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
 }
 static int nvmtl_vk_image_create_typed_options(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
                                               uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers,
-                                              int compress, nvk_image *out);
+                                              nvmtl_image_hint hint, nvk_image *out);
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
     if (nvmtl_vk_init()) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
@@ -1496,13 +1505,21 @@ static int nvmtl_vk_image_create_typed_options(uint32_t w, uint32_t h, uint32_t 
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
     } else {
-        const BOOL compress = d.storageMode == MTLStorageModePrivate && d.pixelFormat == MTLPixelFormatRGBA16Float &&
-            ((d.textureType == MTLTextureType2D && (d.usage & MTLTextureUsageRenderTarget)) ||
-             (d.textureType == MTLTextureType3D && wantStex));
+        const uint32_t mips = (uint32_t)d.mipmapLevelCount, type = (uint32_t)d.textureType;
+        nvmtl_image_hint hint = NVMTL_IMAGE_DEFAULT;
+        if (d.storageMode == MTLStorageModePrivate) {
+            if (mips > 1 && type == MTLTextureType2D &&
+                (d.usage == MTLTextureUsageUnknown || (d.usage & MTLTextureUsageRenderTarget)))
+                hint = NVMTL_IMAGE_MIP_TARGET;
+            else if (d.pixelFormat == MTLPixelFormatRGBA16Float &&
+                     ((type == MTLTextureType2D && (d.usage & MTLTextureUsageRenderTarget)) ||
+                      (type == MTLTextureType3D && wantStex)))
+                hint = NVMTL_IMAGE_TRY_COMPRESSION;
+        }
         if (nvmtl_vk_image_create_typed_options((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8,
-                                                (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType,
-                                                nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength,
-                                                                         (uint32_t)d.depth), compress, &t->_i)) {
+                                                mips, wantStex, type,
+                                                nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength,
+                                                                         (uint32_t)d.depth), hint, &t->_i)) {
             nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil;
         }
     }
@@ -1601,7 +1618,10 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 #include "nvmtl_import_cache.h"
 #include <os/lock.h>
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
-static nvmtl_ic g_ic;
+// WindowServer can keep hundreds of layer textures alive while rewrapping a few surfaces per frame.
+// Reserve metadata for those live references. Only NVMTL_IC_SLOTS imports can outlive their last wrapper.
+static nvmtl_ic_slot g_ic_slots[1024];
+static nvmtl_ic g_ic = NVMTL_IC_INIT(g_ic_slots);
 static os_unfair_lock g_ic_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 {
@@ -1673,7 +1693,7 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
     return 0;
 }
-// A wrapper lets go of its buffer: 1 = the cache owns it now, 0 = it was never cached (destroy it).
+// A wrapper lets go of its buffer: 1 = the cache handled it, 0 = it was never cached (destroy it).
 static int nvmtl_ic_put(nvk_buffer *b)
 {
     unsigned char gone[NVMTL_IC_PAYLOAD];
@@ -1684,10 +1704,154 @@ static int nvmtl_ic_put(nvk_buffer *b)
     if (r) memset(b, 0, sizeof *b);
     return r != 0;
 }
-static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
-                                      uint32_t vkf, uint32_t bpp, int a8, int stex)
+// NVMTL_WS_PRIVATE_NEW (default `read` for WindowServer only, =0 off, =all old broad mode):
+// WindowServer wrapping a surface that has no current family-VRAM tag uses the private-image path instead of importing
+// the surface's family VRAM (measured in WindowServer: 35 ms average / 110 ms max per family import miss, vs ~5 ms to
+// create a private image). The first broad version made EVERY untagged surface private, including render-target and
+// read-write surfaces the compositor draws into; that collapsed WindowServer to ~5 frames/s (private images are copied
+// in and out after GPU writes, and their wrapper cache holds weak values). `read` limits the path to wrappers whose
+// usage is ShaderRead only (one or more sampled window surfaces that are uploaded from CPU pages anyway).
+// mode: 0 off, 1 read-only wrappers, 2 all wrappers.
+static int nvmtl_ws_private_mode(void)
 {
-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
+    static int mode;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_WS_PRIVATE_NEW");
+        if (e && e[0] == '0') mode = 0;
+        else if (e && !strcmp(e, "all")) mode = 2;
+        else if (e && !strcmp(e, "read")) mode = 1;
+        else { const char *m = getprogname(); mode = (m && !strcmp(m, "WindowServer")) ? 1 : 0; }
+        if (mode) nvlog("ws: untagged %s new surfaces use private images (mode=%d NVMTL_WS_PRIVATE_NEW=%s)",
+                        mode == 2 ? "ALL" : "read-only", mode, e ? e : "default");
+    });
+    return mode;
+}
+// NVMTL_WS_PRIVATE_KEEP_MB / NVMTL_WS_PRIVATE_KEEP_MS: a WindowServer private image above only lives as long as the
+// wrappers that alias it: the device's surface cache holds them weakly, and CoreAnimation builds a new wrapper for
+// every update, so each new wrapper recreated the private image (~2-4 ms) and uploaded the surface again (measured:
+// 50 creates and 50 host-page uploads a second for ~15 surfaces a second). Keep the backing strongly for a short idle
+// window so the next wrapper aliases the same image and its seed bookkeeping (nvmtlSurfaceIn then uploads only when
+// the seed moved). Bounded by total image bytes (NVMTL_WS_PRIVATE_KEEP_MB, default 128, 0 = off) and by an idle time
+// (NVMTL_WS_PRIVATE_KEEP_MS, default 400). Evicted entries are released outside the lock.
+#define NVMTL_WSK_SLOTS 16
+static NVMTLWskEntry *g_wsk[NVMTL_WSK_SLOTS];
+static os_unfair_lock g_wsk_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_wsk_bytes;
+static int g_wsk_purge_pending;
+static uint64_t nvmtl_wsk_max_bytes(void)
+{
+    static uint64_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_WS_PRIVATE_KEEP_MB", 128) << 20; });
+    return v;
+}
+static uint64_t nvmtl_wsk_idle_ns(void)
+{
+    static uint64_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_WS_PRIVATE_KEEP_MS", 400); if (!v) v = 1; v *= 1000000ull; });
+    return v;
+}
+static void nvmtl_wsk_purge(uint64_t now)
+{
+    const uint64_t idle = nvmtl_wsk_idle_ns();
+    NSMutableArray *gone = nil;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) {
+        NVMTLWskEntry *e = g_wsk[i];
+        if (e && e->lastNs + idle <= now) {
+            if (!gone) gone = [NSMutableArray array];
+            [gone addObject:e]; g_wsk_bytes -= e->bytes; g_wsk[i] = nil;
+        }
+    }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    gone = nil;
+}
+static dispatch_queue_t nvmtl_wsk_queue(void)
+{
+    static dispatch_queue_t q; static dispatch_once_t o;
+    dispatch_once(&o, ^{ q = dispatch_queue_create("nvmtl.wsk.purge", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+static void nvmtl_wsk_schedule_purge(void);
+static void nvmtl_wsk_purge_async(void)
+{
+    __atomic_store_n(&g_wsk_purge_pending, 0, __ATOMIC_RELEASE);
+    nvmtl_wsk_purge(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    int any = 0;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) if (g_wsk[i]) { any = 1; break; }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    // Only the scheduler claims pending. An insert may already have armed the next pass.
+    if (any) nvmtl_wsk_schedule_purge();
+}
+static void nvmtl_wsk_schedule_purge(void)
+{
+    if (__atomic_exchange_n(&g_wsk_purge_pending, 1, __ATOMIC_ACQ_REL)) return;
+    const uint64_t idle = nvmtl_wsk_idle_ns();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(idle + 50000000ull)), nvmtl_wsk_queue(), ^{ nvmtl_wsk_purge_async(); });
+}
+// The device's weak cache is the sole lookup by surface. The LRU only pins
+// its result, so a hit needs neither a second descriptor key nor a cookie
+// written to the IOSurface. The live backing owns the surface.
+static void nvmtl_wsk_touch(NVMTLTexture *t)
+{
+    if (!nvmtl_wsk_max_bytes()) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) {
+        NVMTLWskEntry *e = g_wsk[i];
+        if (e && e->backing == t) { e->lastNs = now; break; }
+    }
+    os_unfair_lock_unlock(&g_wsk_lock);
+}
+static void nvmtl_wsk_put(NVMTLTexture *t)
+{
+    const uint64_t bytes = t->_i.alloc;  // includes Vulkan's row and tile padding
+    const uint64_t maxb = nvmtl_wsk_max_bytes();
+    if (!bytes || bytes > maxb) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nvlog("ws: private keep cache on (max %llu MB, idle %llu ms)",
+              (unsigned long long)(maxb >> 20), (unsigned long long)(nvmtl_wsk_idle_ns() / 1000000ull));
+    });
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = nvmtl_wsk_idle_ns();
+    NVMTLWskEntry *e = [NVMTLWskEntry new];
+    e->backing = t; e->lastNs = now; e->bytes = bytes;
+    NSMutableArray *gone = nil;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) {
+        NVMTLWskEntry *o = g_wsk[i];
+        if (o && o->lastNs + idle <= now) {
+            if (!gone) gone = [NSMutableArray array];
+            [gone addObject:o]; g_wsk_bytes -= o->bytes; g_wsk[i] = nil;
+        }
+    }
+    int slot = -1;
+    for (;;) {
+        if (g_wsk_bytes <= maxb - bytes)
+            for (int i = 0; i < NVMTL_WSK_SLOTS; i++) if (!g_wsk[i]) { slot = i; break; }
+        if (slot >= 0) break;
+        int lru = -1;
+        for (int i = 0; i < NVMTL_WSK_SLOTS; i++)
+            if (g_wsk[i] && (lru < 0 || g_wsk[i]->lastNs < g_wsk[lru]->lastNs)) lru = i;
+        if (lru < 0) break;
+        if (!gone) gone = [NSMutableArray array];
+        [gone addObject:g_wsk[lru]]; g_wsk_bytes -= g_wsk[lru]->bytes; g_wsk[lru] = nil;
+    }
+    if (slot >= 0) { g_wsk[slot] = e; g_wsk_bytes += bytes; }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    gone = nil;
+    nvmtl_wsk_schedule_purge();
+}
+static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
+                                      uint32_t vkf, uint32_t bpp, int a8, int stex, int priv_ok)
+{
+    int ws_priv_new = 0;
+    const int ws_mode = nvmtl_ws_private_mode();
+    if (ws_mode && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()
+        && !nvmtl_vram_tag_current(surf, 0, IOSurfaceGetSeed(surf)) && priv_ok)
+        ws_priv_new = 1;
+    if (!ws_priv_new && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
         size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
         if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0) {
             nvk_buffer vb;
@@ -1740,7 +1904,7 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
     return usage;
 }
 
-static char nvmtl_surface_cache_key;
+static char nvmtl_surface_cache_key, nvmtl_family_key;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
@@ -1767,8 +1931,24 @@ static char nvmtl_surface_cache_key;
     }
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
-    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
-    NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
+    const int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    // NVMTL_WS_PRIVATE_NEW=read: only wrappers that are sampled read-only (no render target / shader write use)
+    const int wsm = nvmtl_ws_private_mode();
+    const int ws_ro = (d.usage & MTLTextureUsageShaderRead) && !(d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+    // Before the first GPU write has landed there is no current tag. A reader created
+    // then must still alias the writer's family VRAM, even within one command buffer.
+    // All live family wrappers of this plane retain one token. The device cache holds
+    // it weakly, so dropping a newer wrapper cannot hide a still-live older writer.
+    uint32_t bw, bh, bb;
+    const BOOL single = wsm && surf && !plane && IOSurfaceGetPlaneCount(surf) <= 1
+                     && !nvmtl_vk_format_block(vkf, &bw, &bh, &bb);
+    NSNumber *familyKey = single ? @(IOSurfaceGetID(surf)) : nil;
+    NSObject *family = familyKey ? [cache objectForKey:familyKey] : nil;
+    const BOOL priv_ok = single && !family && (wsm == 2 || ws_ro);
+    // If the reader came first, use its mutable image for compatible views.
+    // Resource options and framebufferOnly belong to the individual wrapper.
+    NSArray *key = single ? @[familyKey, @(w), @(h), @(bpp)] :
+                   surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
     // surface must share that image, just as successful family imports do,
@@ -1778,11 +1958,12 @@ static char nvmtl_surface_cache_key;
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
+            if (priv_ok) nvmtl_wsk_touch(backing);
             nvmtl_texture_desc_swizzle(alias, d);
             return alias;
         }
     }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
+    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, priv_ok)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
@@ -1791,7 +1972,18 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && !t->_vramOn) [cache setObject:t forKey:key];
+    if (familyKey && t->_vramOn) {
+        if (!family) { family = [NSObject new]; [cache setObject:family forKey:familyKey]; }
+        objc_setAssociatedObject(t, &nvmtl_family_key, family, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (key && !t->_vramOn) {
+        [cache setObject:t forKey:key];
+        if (priv_ok) {
+            // An external writer may first appear between two uses of this backing,
+            // before the seed changes. Check the busy record even on a seed hit.
+            t->_clientWritten = YES;
+            nvmtl_wsk_put(t);
+        }
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }

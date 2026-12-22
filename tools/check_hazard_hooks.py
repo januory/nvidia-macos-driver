@@ -32,7 +32,11 @@ hooks = [
     ("NVMTLObjects.m", r"\bnvmtl_hz_bind_buffer\(", 7),    # vertex, fragment, bytes; compute nil, buffer, bytes x2
     ("NVMTLObjects.m", r"\bnvmtl_hz_bind_texture\(", 3),   # vertex, fragment, compute
     ("NVMTLObjects.m", r"\bnvmtl_hz_bind_storage\(", 3), ("NVMTLObjects.m", r"\bnvmtl_hz_bind_texel\(", 3),
-    ("NVMTLObjects.m", r"\bnvmtl_hz_use\(_cb", 6),        # render x4, compute x2
+    ("NVMTLRenderCommandEncoder", r"\bnvmtl_hz_use\(_cb", 4),
+    # Compute delegates each element to useResource:usage: so indirect
+    # texture preparation and hazard tracking see the same declarations.
+    ("NVMTLComputeCommandEncoder", r"\bnvmtl_hz_use\(_cb, r, u\)", 1),
+    ("NVMTLComputeCommandEncoder", r"\[self useResource:r\[i\] usage:u\]", 1),
     ("NVMTLObjects.m", r"NVMTL_HZ_BLIT\(", 9),             # every blit command
     ("NVMTLObjects.m", r"\[self nvmtlHzForceFull\]", 5),  # fetch pipeline, patch, ICB, two indirect draws
     ("NVMTLObjects.m", r"\bnvmtlHzRestart:", 4),
@@ -44,6 +48,8 @@ hooks = [
     ("NVMTLDevice.m", r"nvmtl_pipeline_key_log\(", 4),                       # vertex, fragment, kernel + the definition
 ]
 src = {"NVMTLObjects.m": objc, "nvmtl_vk.c": vk, "NVMTLDevice.m": dev}
+for encoder in ("NVMTLRenderCommandEncoder", "NVMTLComputeCommandEncoder"):
+    src[encoder] = objc.partition("@implementation " + encoder)[2].partition("@end")[0]
 short = []; total = 0
 for f, pat, least in hooks:
     n = len(re.findall(pat, src[f])); total += n

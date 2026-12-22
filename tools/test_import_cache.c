@@ -10,7 +10,9 @@ typedef struct { void *buf; int tag; } H;   /* stands in for a buffer handle */
 
 int main(void)
 {
-    nvmtl_ic *c = calloc(1, sizeof *c); H h = { (void *)0x1000, 7 }, out; unsigned char gone[NVMTL_IC_PAYLOAD], ev[NVMTL_IC_PAYLOAD]; uintptr_t evid;
+    nvmtl_ic_slot slots[NVMTL_IC_SLOTS];
+    nvmtl_ic table = NVMTL_IC_INIT(slots), *c = &table;
+    H h = { (void *)0x1000, 7 }, out; unsigned char gone[NVMTL_IC_PAYLOAD], ev[NVMTL_IC_PAYLOAD]; uintptr_t evid;
     ARM("a second wrapper of the same surface reuses the import instead of making one",
         nvmtl_ic_insert(c, 42, 4096, 111, (uintptr_t)h.buf, &h, sizeof h, ev, &evid) == 1 &&
         nvmtl_ic_acquire(c, 42, 4096, 111, &out, sizeof out) == 1 && out.buf == h.buf && out.tag == 7);
@@ -37,7 +39,7 @@ int main(void)
     ARM("a stale entry survives while a wrapper holds it, and is destroyed by the last release",
         nvmtl_ic_release(c, (uintptr_t)a.buf, 20, gone) == 2 && ((H *)gone)->buf == a.buf);
     /* a full table gives up the idle entry unused longest; entries in use are never given up */
-    free(c); c = calloc(1, sizeof *c);
+    table = (nvmtl_ic)NVMTL_IC_INIT(slots);
     for (uintptr_t i = 1; i <= NVMTL_IC_SLOTS; i++) { H x = { (void *)(0x10000 + i), (int)i }; nvmtl_ic_insert(c, (uint32_t)i, 64, i, (uintptr_t)x.buf, &x, sizeof x, ev, &evid); }
     H extra = { (void *)0x99999, 0 };
     ARM("a full table of busy entries caches nothing more and gives nothing up",
@@ -45,6 +47,35 @@ int main(void)
     nvmtl_ic_release(c, 0x10000 + 7, 500, gone); nvmtl_ic_release(c, 0x10000 + 9, 100, gone);
     ARM("a full table gives up the idle entry unused longest",
         nvmtl_ic_insert(c, 900, 64, 1, (uintptr_t)extra.buf, &extra, sizeof extra, ev, &evid) == 1 && evid == 0x10000 + 9 && ((H *)ev)->tag == 9);
-    free(c);
+    /* More live layers than idle slots. No live import may be evicted to cache another layer. */
+    enum { layers = NVMTL_IC_SLOTS + 12 };
+    nvmtl_ic_slot live[layers];
+    table = (nvmtl_ic)NVMTL_IC_INIT(live);
+    int matched = 1;
+    for (uintptr_t i = 1; i <= layers; i++) {
+        H x = { (void *)(0x10000 + i), (int)i };
+        matched &= nvmtl_ic_insert(c, (uint32_t)i, 64, i, (uintptr_t)x.buf, &x, sizeof x, ev, &evid) && !evid;
+    }
+    for (int i = 1; i <= layers; i++) {
+        matched &= nvmtl_ic_acquire(c, i, 64, i, &out, sizeof out) && out.tag == i;
+        matched &= nvmtl_ic_release(c, 0x10000 + i, i, gone) == 1;
+    }
+    ARM("all active layers share their imports across a second frame", matched && c->idle == 0);
+    for (int i = 1; i <= layers; i++) {
+        int r = nvmtl_ic_release(c, 0x10000 + i, i, gone);
+        if (i <= NVMTL_IC_SLOTS) matched &= r == 1;
+        else {
+            memcpy(&out, gone, sizeof out);
+            matched &= r == 2 && out.tag == i - NVMTL_IC_SLOTS;
+        }
+    }
+    ARM("only the most recently released imports stay idle", matched && c->idle == NVMTL_IC_SLOTS &&
+        c->count == NVMTL_IC_SLOTS && !nvmtl_ic_acquire(c, 1, 64, 1, &out, sizeof out));
+    ARM("the newest import survives compaction and becomes live again",
+        nvmtl_ic_acquire(c, layers, 64, layers, &out, sizeof out) && out.tag == layers && c->idle == NVMTL_IC_SLOTS - 1);
+    int expired = 0, n;
+    while ((n = nvmtl_ic_expire(c, 0, 0, 1, list, 4))) expired += n;
+    ARM("bounded expiry drains only the idle imports", expired == NVMTL_IC_SLOTS - 1 && !c->idle && c->count == 1 &&
+        nvmtl_ic_release(c, 0x10000 + layers, 200, gone) == 1 && nvmtl_ic_expire(c, 201, 0, 0, list, 4) == 1 && !c->count);
     return fails ? 1 : 0;
 }

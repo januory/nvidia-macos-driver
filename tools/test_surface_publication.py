@@ -24,7 +24,7 @@ fixture = r'''
 #include <string.h>
 #include <time.h>
 #import <objc/runtime.h>
-typedef struct __IOSurface { unsigned seed; unsigned char cpu[4]; } Surface;
+typedef struct __IOSurface { unsigned seed; unsigned char cpu[4]; uint32_t sid; } Surface;
 typedef int IOReturn;
 enum { kIOSurfaceLockReadOnly = 1 };
 typedef struct { unsigned w,h,bpp; unsigned char gpu[4]; } Image;
@@ -32,7 +32,7 @@ static dispatch_semaphore_t entered, release_read;
 static unsigned uploads, gpu_seed;
 static unsigned long long g_surfin_skip, g_surfin_copy;
 static uint32_t IOSurfaceGetSeed(IOSurfaceRef s) { return s->seed; }
-static unsigned IOSurfaceGetID(IOSurfaceRef s) { return 1; }
+static unsigned IOSurfaceGetID(IOSurfaceRef s) { return s->sid; }
 static IOReturn IOSurfaceLock(IOSurfaceRef s, unsigned opts, uint32_t *seed) {
     if (!opts) s->seed++;
     if (seed) *seed=s->seed;
@@ -48,7 +48,7 @@ static void *IOSurfaceGetBaseAddress(IOSurfaceRef s) { return s->cpu; }
 static size_t IOSurfaceGetAllocSize(IOSurfaceRef s) { return sizeof s->cpu; }
 // the imported-pages upload is unavailable here, so every upload takes the CPU copy this test checks
 // the host-page fast paths (#399) report "not available", so the copies below take the plain path this test checks
-static int nvmtl_vk_image_write_host(void *q, Image *img, void *base, size_t row, size_t bytes, void *cache) { return -1; }
+static int nvmtl_vk_image_write_host(void *q, Image *img, void *base, size_t row, size_t bytes, void *cache, IOSurfaceRef surface) { return -1; }
 static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row, size_t bytes, void *cache) { return -1; }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger p) { return 1; }
 static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger p, unsigned seed) { return gpu_seed == seed; }
@@ -56,9 +56,13 @@ static void nvmtl_vram_tag_set(IOSurfaceRef s, NSUInteger p, unsigned seed) { gp
 static unsigned nvmtl_vram_tag_bump(IOSurfaceRef s, NSUInteger p, unsigned seed) { return 1; }
 // the kernel's VRAM mark: dirtyAnswer for the blocking one (1 = refused, the copy path), tryAnswer for the try that never
 // waits for the accelerator lock (1 = the lock was taken, -1 = refused); each call counted
-static int dirtyAnswer=1, tryAnswer=-1; static unsigned blockingDirties, tries;
+static int dirtyAnswer=1, failRead; static unsigned blockingDirties;
+static _Atomic int tryAnswer=-1; static _Atomic unsigned tries;
 static int nvmtl_vk_surface_dirty(unsigned s, unsigned p) { blockingDirties++; return dirtyAnswer; }
 static int nvmtl_vk_surface_dirty_try(unsigned s, unsigned p) { tries++; return tryAnswer; }
+// whether the accelerator lets a mark give up instead of waiting for its lock (NVAccelSurfaceWait); 0 = an older one
+static int accelTries = 1;
+static int nvmtl_vk_accel_surface_wait(void) { return accelTries; }
 static int nvmtl_noseed(void) { return 0; }
 // own-write tracking across planes (nvmtl_plane_seed.h) is off unless NVMTL_PLANE_SEED=1; its surface-property and page-key
 // calls are stubs here, so every arm below runs the default path
@@ -80,6 +84,7 @@ static int nvmtl_vk_image_write(void *q, Image *i, void *base, size_t row) {
     memcpy(i->gpu,base,4); uploads++; return 0;
 }
 static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
+    if (failRead) return -1;
     dispatch_semaphore_signal(entered);
     assert(!dispatch_semaphore_wait(release_read,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)));
     memcpy(base,i->gpu,4); return 0;
@@ -102,8 +107,16 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
 checks = r'''
 @end
 int main(int argc, char **argv) { @autoreleasepool {
-    Surface s={.seed=1};
+    if (argc > 2) accelTries = 0;
+    Surface s={.seed=1,.sid=UINT32_MAX};
     NVMTLTexture *t=[NVMTLTexture new]; t->_surf=&s; t->_i=(Image){.w=1,.h=1,.bpp=4,.gpu={0,128,255,255}};
+    Surface sameID=s, other={.sid=1};
+    NVMTLTexture *peer=[NVMTLTexture new]; peer->_surf=&sameID;
+    NVMTLTexture *plane=[NVMTLTexture new]; plane->_surf=&s; plane->_plane=1;
+    NVMTLTexture *different=[NVMTLTexture new]; different->_surf=&other;
+    assert(nvmtl_surface_sync(t)==nvmtl_surface_sync(peer));
+    assert(nvmtl_surface_sync(t)!=nvmtl_surface_sync(plane));
+    assert(nvmtl_surface_sync(t)!=nvmtl_surface_sync(different));
     NVMTLTexture *alias=[NVMTLTexture new];
     if (argc > 1) { alias->_surf=&s; alias->_vramOn=YES; t->_vramOn=YES; }
     else alias->_parent=t;
@@ -146,11 +159,26 @@ int main(int argc, char **argv) { @autoreleasepool {
     [NSThread sleepForTimeInterval:0.02];
     const unsigned after=tries; [NSThread sleepForTimeInterval:0.02];
     assert(after>settledTries && tries==after && !blockingDirties);   // it took, and the retries stopped
-    tryAnswer=-1; tries=2;
-    // any other publication asks with the blocking mark, as before
-    dirtyAnswer=0;
-    assert([w nvmtlSurfaceOut] && tries==2 && blockingDirties==1);
-    dirtyAnswer=1;
+    // A busy first mark has no prior publication to rely on. CPU pixels must
+    // be ready at success, even if the accelerator never accepts another try.
+    if (!accelTries) {
+        tries=0; blockingDirties=0; dirtyAnswer=0;
+        assert([w nvmtlSurfaceOut] && !tries && blockingDirties==1);
+    } else {
+        tryAnswer=0; tries=0; blockingDirties=0;
+        assert([w nvmtlSurfaceOut] && tries==1 && !blockingDirties && w->_surfSynced);
+        tryAnswer=1; const unsigned firstTries=tries;
+        memcpy(w->_i.gpu,orange,4);
+        dispatch_semaphore_signal(release_read);
+        assert([w nvmtlSurfaceOut] && tries==firstTries+1 && !blockingDirties && w->_surfSynced);
+        assert(!memcmp(ws.cpu,orange,4) && w->_surfSeed==ws.seed);
+        failRead=1; w->_surfSynced=NO;
+        assert(![w nvmtlSurfaceOut] && !w->_surfSynced);
+        failRead=0;
+        tryAnswer=-1; const unsigned refused=tries;
+        dispatch_semaphore_signal(release_read);   // the copy-out path's read stub waits for this one release
+        assert([w nvmtlSurfaceOut] && tries==refused+1 && !blockingDirties);   // refused: copied out
+    }
     // a surface another process is still drawing (PR #398): this process waits for that write before it imports, and
     // remembers the surface as client-written so every later import waits too; its own writes never wait
     Surface cs={.seed=3}; NVMTLTexture *c=[NVMTLTexture new]; c->_surf=&cs; c->_i=(Image){.w=1,.h=1,.bpp=4};
@@ -160,9 +188,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     assert(busyWaits==1 && c->_clientWritten);
     busyForeign=0; cs.seed++; [c nvmtlSurfaceIn];
     assert(busyWaits==2);
-    puts("PASS: overlapping publication preserves GPU pixels; later CPU edits import; a publication after the commit's "
-         "VRAM mark never waits for the accelerator lock and retries a busy re-mark off its thread; another process's "
-         "write is waited for before import");
+    puts("PASS: overlapping publication, CPU edits, busy first-mark copy-out, deferred re-mark and foreign writers");
 } return 0; }
 '''
 with tempfile.TemporaryDirectory() as directory:
@@ -172,3 +198,4 @@ with tempfile.TemporaryDirectory() as directory:
                     str(path / 'test.m'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test')], check=True)
     subprocess.run([str(path / 'test'), 'shared'], check=True)
+    subprocess.run([str(path / 'test'), 'shared', 'no-try'], check=True)

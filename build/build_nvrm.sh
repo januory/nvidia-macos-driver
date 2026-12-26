@@ -10,7 +10,7 @@ set -uo pipefail
 SRC=$(cd "${1:?kexts/NVRM directory}" && pwd); OGKM=$(cd "${2:?built open-gpu-kernel-modules tree}" && pwd); OUT=${3:?output directory}
 HERE=$(cd "$(dirname "$0")" && pwd)
 unset NM_TAHOE   # NVRM is one binary for macOS 15 and 26; only NVAccel has a Tahoe build
-rm -rf "$OUT"; mkdir -p "$OUT/NVRM.kext/Contents/MacOS"; OUT=$(cd "$OUT" && pwd)
+rm -rf "$OUT" && mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd) || exit 1
 NV="$OGKM/src/nvidia"; KMS="$OGKM/src/nvidia-modeset"
 # The archives linked here must come from a tree that carries exactly this revision's patches (build_rm620.sh applies them
 # and records their names): two patches once sat in the repository while the archives were built without them.
@@ -70,10 +70,16 @@ OGKM="$OGKM" python3 -B "$HERE/../kexts/NVRM/rmcc.py" "$SRC/nvrm_pmgr.c" "$OUT/n
 OBJS+=("$OUT/nvrm_pmgr.o")
 bash "$HERE/warn_ceiling.sh" nvrm "$(cat "$OUT"/*.o.err "$OUT/kapi.err" "$OUT/pageoff.err" "$OUT/pmgr.err" | grep -c ': warning:')" || exit 4
 xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "${OBJS[@]}" \
-  "$NV/_out/Darwin_x86_64/libnvkernel.a" "$KMSLIB" -o "$OUT/NVRM.kext/Contents/MacOS/NVRM" 2>"$OUT/link.err" || { echo "STOP: link failed"; grep -v "built for newer" "$OUT/link.err" | head; exit 1; }
+  "$NV/_out/Darwin_x86_64/libnvkernel.a" "$KMSLIB" -o "$OUT/NVRM" 2>"$OUT/link.err" || { echo "STOP: link failed"; grep -v "built for newer" "$OUT/link.err" | head; exit 1; }
 bash "$HERE/warn_ceiling.sh" nvrm-link "$(grep -c 'warning' "$OUT/link.err")" "$OUT/link.err" || exit 4
-cp "$SRC/Info.plist" "$OUT/NVRM.kext/Contents/Info.plist"
-xcrun nm -u "$OUT/NVRM.kext/Contents/MacOS/NVRM" > "$OUT/imports.txt"
-xcrun nm "$OUT/NVRM.kext/Contents/MacOS/NVRM" > "$OUT/symbols.txt"
-xcrun strip -S "$OUT/NVRM.kext/Contents/MacOS/NVRM"
+# The kext linker accepts unresolved imports. Check the actual link (including
+# KMS_ARCHIVE overrides) before publishing a bundle that kmutil would reject.
+xcrun nm -u "$OUT/NVRM" > "$OUT/imports.txt" && [ -s "$OUT/imports.txt" ] || { echo "STOP: cannot read NVRM imports"; exit 1; }
+awk '$NF ~ /^___x86_(return_thunk|indirect_thunk)(_|$)/ { print "STOP: unsupported NVRM import " $NF; bad=1 }
+     END { exit bad }' "$OUT/imports.txt" || { echo "Rebuild both archives with build_rm620.sh and build_kms620.sh"; exit 1; }
+xcrun nm "$OUT/NVRM" > "$OUT/symbols.txt" || exit 1
+xcrun strip -S "$OUT/NVRM" || exit 1
+mkdir -p "$OUT/NVRM.kext/Contents/MacOS" || exit 1
+cp "$SRC/Info.plist" "$OUT/NVRM.kext/Contents/Info.plist" || exit 1
+mv "$OUT/NVRM" "$OUT/NVRM.kext/Contents/MacOS/NVRM" || exit 1
 echo "NVRM $(shasum -a 256 "$OUT/NVRM.kext/Contents/MacOS/NVRM" | cut -c1-16) $(stat -f %z "$OUT/NVRM.kext/Contents/MacOS/NVRM") B uuid $(xcrun otool -l "$OUT/NVRM.kext/Contents/MacOS/NVRM" | awk '/LC_UUID/{getline; getline; print $2; exit}') from $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo "$SRC")"

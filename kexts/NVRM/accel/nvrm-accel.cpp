@@ -359,6 +359,7 @@ public:
     NVRMUtilization     fUtil = {};
     uint64_t            fUtilUpdated = 0;
     bool                fUtilValid = false;
+    volatile SInt64     fVmInUse = 0;   // live NVVidMemory bytes on this accelerator, excluding parked and scanout
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fGopNote = nullptr;     // NMGopFB: an AMD integrated GPU's panel, published as head 4 with the hybrid switch on
@@ -1140,6 +1141,15 @@ public:
                 d->removeObject(keys[i]);
             }
         }
+        // The global sysctl totals count new grants across all cards and miss
+        // reuse of parked memory. Sample this card even if firmware polling stopped.
+        const SInt64 inUse = OSAddAtomic64(0, &fVmInUse);
+        if (inUse > 0) {
+            OSNumber *n = OSNumber::withNumber((unsigned long long)inUse, 64);
+            if (n) { d->setObject("In use system memory", n); n->release(); }
+        } else {
+            d->removeObject("In use system memory");
+        }
 #endif
         setProperty("PerformanceStatistics", d);
         d->release();
@@ -1300,6 +1310,7 @@ bool NVVidMemory::allocPhysical()
             fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
             *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
             OSAddAtomic64(1, &gCntVmUnparked);
+            OSAddAtomic64((SInt64)fBytes, &owner->fVmInUse);
             return true;
         }
         releaseParked();   // the resource grew: its old VRAM cannot hold it
@@ -1328,6 +1339,7 @@ bool NVVidMemory::allocPhysical()
     }
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
+    OSAddAtomic64((SInt64)fBytes, &owner->fVmInUse);
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
     ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
          this, fBytes, fPhys, fKva, r.mappedTotal);
@@ -1344,6 +1356,7 @@ void NVVidMemory::deallocPhysical()
     }
     if (!fRmHandle) return;
     OSAddAtomic64(1, &gCntVmDealloc); OSAddAtomic64((SInt64)fBytes, &gCntVmDeallocBytes);
+    if (NVAccel *owner = NVAccel::resolve(fAccel)) OSAddAtomic64(-(SInt64)fBytes, &owner->fVmInUse);
     // The family frees a surface's VRAM after copying it back for the CPU, and backs the surface with new VRAM when the
     // GPU needs it again. The Metal plugin imported the old VRAM once and keeps drawing into it, so from then on the
     // display and every copy-back read new, never-written VRAM: black frames, and windows black until a drag made
@@ -1380,6 +1393,7 @@ void NVVidMemory::releaseParked()
 void NVVidMemory::free()
 {
     if (fRmHandle && !fScanout) {
+        if (NVAccel *owner = NVAccel::resolve(fAccel)) OSAddAtomic64(-(SInt64)fBytes, &owner->fVmInUse);
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
         fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
     }

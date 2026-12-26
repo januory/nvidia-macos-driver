@@ -66,9 +66,14 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 
 #define LOG(fmt, ...) do { kprintf("NVRM-xnu: " fmt "\n", ##__VA_ARGS__); IOLog("NVRM-xnu: " fmt "\n", ##__VA_ARGS__); } while (0)
 
-// Longest a utilization firmware read may take before it counts as hung (chosen by us: two orders above a control
+// Longest a utilization firmware read may take before it counts as slow (chosen by us: two orders above a control
 // round trip, an order below the firmware's own timeout); the read's real duration is logged when it trips.
 static const uint64_t kUtilHangNs = 500ull * 1000 * 1000;
+// Longer than this is a firmware that stopped answering: the sampler stops at once.
+static const uint64_t kUtilHungNs = 2000ull * 1000 * 1000;
+// A read between the two limits is slow, not hung (the GPU was busy, or the RM lock was held): one of them must not
+// end sampling for the whole boot, so only this many in a row do. A fast read, failed or not, starts the count again.
+static const unsigned kUtilSlowReadsMax = 3;
 
 extern "C" { NvBool nvkms_xnu_load(void); }
 class NVRM;
@@ -219,6 +224,7 @@ private:
     IOLock      *fUtilizationLock = nullptr;
     void        *fUtilizationState = nullptr;
     bool         fUtilizationStopping = false;
+    unsigned     fUtilSlowReads = 0;
     uint32_t     fPassDone = 0;
     IOWorkLoop  *fWorkLoop = NULL;
     IOFilterInterruptEventSource *fIntSrc = NULL;
@@ -2625,15 +2631,25 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
                            OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
         // A hung firmware read must not be repeated: it holds the RM's exclusive lock for its whole duration, and
         // re-issued every second it keeps other processes and the window server blocked, which stalls shutdown.
-        // Longer than kUtilHangNs is a firmware that stopped answering, not a slow GPU, so the sampler stops for the
-        // rest of this boot; a fast failure keeps retrying.
+        // Longer than kUtilHungNs is a firmware that stopped answering, not a slow GPU, so the sampler stops for the
+        // rest of this boot; a fast failure keeps retrying. Between the two limits the read is only slow, and the
+        // sampler stops after kUtilSlowReadsMax of those in a row.
         const uint64_t utilT0 = mach_absolute_time();
         const bool ok = ready && nvrm_query_utilization(fNv.gpu_id, &fUtilizationState, sample);
         uint64_t utilNs = 0; absolutetime_to_nanoseconds(mach_absolute_time() - utilT0, &utilNs);
         if (ready && utilNs > kUtilHangNs) {
-            fUtilizationStopping = true;
-            LOG("utilization: a firmware read took %llu ms (limit %llu) - sampling stopped for this boot so the RM lock is not held again",
-                (unsigned long long)(utilNs / 1000000ull), (unsigned long long)(kUtilHangNs / 1000000ull));
+            const unsigned long long utilMs = utilNs / 1000000ull, limitMs = kUtilHangNs / 1000000ull;
+            const bool hung = utilNs > kUtilHungNs;
+            if (hung || ++fUtilSlowReads >= kUtilSlowReadsMax) {
+                fUtilizationStopping = true;
+                LOG("utilization: a firmware read took %llu ms (limit %llu, %s) - sampling stopped for this boot so the RM lock is not held again",
+                    utilMs, limitMs, hung ? "the firmware stopped answering" : "this many in a row");
+            } else {
+                LOG("utilization: a firmware read took %llu ms (limit %llu), %u of %u in a row - sampling goes on",
+                    utilMs, limitMs, fUtilSlowReads, kUtilSlowReadsMax);
+            }
+        } else if (ready) {
+            fUtilSlowReads = 0;
         }
         IOLockUnlock(fUtilizationLock);
         nv_xnu_pm_exit(counted);

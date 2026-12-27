@@ -199,6 +199,33 @@ fn sampler_binding_of(asm: &str, ops: &[(&str, &str)], sampled_image: &str) -> O
 }
 
 #[test]
+fn a_single_shadow_map_at_the_start_of_angles_texture_env_is_sampled() {
+    let input = include_str!("fixtures/gl/single_shadow_texture_env.ll");
+    let retry = inline_and_forward_object_fields(input).expect("inline the shadow helper");
+    assert!(retry.contains("%life = bitcast ptr %envs to ptr"), "{retry}");
+    assert!(retry.contains("[1 x ptr addrspace(1)], ptr %textures, i64 0, i64 0"), "{retry}");
+    assert!(retry.contains("[1 x ptr addrspace(2)], ptr %samplers, i64 0, i64 0"), "{retry}");
+    let spv = translate_native_no_retry(&retry, Stage::Fragment).expect("translate the shadow sample");
+    let asm = disassemble(&spv).expect("disassemble");
+    let ops = operations(&asm);
+    let samples: Vec<_> = ops.iter().filter_map(|(_, body)| {
+        body.strip_prefix("OpImageSampleImplicitLod ")?.split_whitespace().nth(1)
+    }).collect();
+    assert_eq!(samples.len(), 1, "the texture sample must survive:\n{asm}");
+    assert_eq!(
+        sampler_binding_of(&asm, &ops, samples[0]),
+        metal2vulkan::reflect::sampler_resource_binding(5),
+        "element zero must use the declared sampler slot:\n{asm}"
+    );
+    // The per-draw table reserves its first 64 entries for buffers.
+    assert!(ops.iter().any(|(_, body)| {
+        body.strip_prefix("OpIAdd ").and_then(|args| args.split_whitespace().nth(1))
+            .and_then(|id| constant_value(&ops, id)) == Some(64 + 3)
+    }), "the texture lookup must start at Metal slot 3:\n{asm}");
+    spirv_val(&spv);
+}
+
+#[test]
 fn a_sampler_array_element_reached_through_angles_texture_env_samples_its_own_element() {
     // #449: the shadow map of light 1 is element 1 of both arrays. As written the helper's sampler is a pointer read out
     // of the env object, which has no sampler state; the inline retry must forward it, and must also see the element

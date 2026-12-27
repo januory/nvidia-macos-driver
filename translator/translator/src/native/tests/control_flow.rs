@@ -2070,19 +2070,17 @@ declare i32 @air.atomic.global.load.i32(ptr addrspace(1), i32, i32, i1)
     .flat_map(|word| word.to_le_bytes())
     .collect::<Vec<_>>();
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpAtomicLoad"), "{asm}");
-    assert!(asm.contains("OpInBoundsAccessChain"), "{asm}");
-    assert!(
-        !asm.contains("OpVariable %_ptr_Workgroup_uint Workgroup"),
-        "atomic must retain the raw StorageBuffer cursor:\n{asm}"
-    );
-    if std::process::Command::new("spirv-val")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
-    }
+    // BDA lowers the cursor to a physical address. Check the actual atomic
+    // operand so an unrelated access chain cannot satisfy this regression.
+    let atomic_ptr = asm.lines().find_map(|line| {
+        line.split_once("OpAtomicLoad ")?.1.split_whitespace().nth(1)
+    }).expect("atomic pointer");
+    let ptr_type = asm.lines().find_map(|line| {
+        line.strip_prefix(atomic_ptr)?.strip_prefix(" = OpConvertUToPtr ")?.split_whitespace().next()
+    }).unwrap_or_else(|| panic!("atomic must consume the converted address:\n{asm}"));
+    assert!(asm.contains(&format!("{ptr_type} = OpTypePointer PhysicalStorageBuffer ")), "{asm}");
+    assert!(asm.contains("OpPhi") && asm.contains("OpIAdd"), "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
 
 #[test]

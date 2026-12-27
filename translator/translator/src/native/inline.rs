@@ -274,7 +274,7 @@ fn parse_def_header(header: &str) -> Option<DefSig> {
     // shader as external definitions, though nothing outside the module calls them. A descriptor-backed pointer (a texture
     // unit's state in the GL uniform block) passed to one cannot cross the call, so they must be splice-able like internal
     // helpers ("byte cursor cannot cross the call"; Stellaris's system view).
-    let internal = pre_words.contains(&"internal") || name.starts_with("@gld.");
+    let internal = pre_words.contains(&"internal") || pre_words.contains(&"private") || name.starts_with("@gld.");
     let ret_ty = ret_type_from_pre(pre).unwrap_or_default();
     let close = matching_paren(rest, paren)?;
     let params_str = &rest[paren + 1..close];
@@ -377,7 +377,7 @@ fn parse_call(line: &str) -> Option<CallSite> {
     let rhs = rhs.trim_start();
     let after_call = rhs.strip_prefix("call ")?;
     let at = after_call.find('@')?;
-    if after_call[..at].contains('(') {
+    if call_prefix_has_forbidden_paren(&after_call[..at]) {
         return None;
     }
     let paren = after_call[at..].find('(')? + at;
@@ -395,6 +395,32 @@ fn parse_call(line: &str) -> Option<CallSite> {
         ret_ty,
         args,
     })
+}
+
+fn call_prefix_has_forbidden_paren(prefix: &str) -> bool {
+    let mut in_quotes = false;
+    for (idx, ch) in prefix.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => {
+                let before = &prefix[..idx];
+                let allowed = ["addrspace", "dereferenceable", "dereferenceable_or_null", "align"]
+                    .iter()
+                    .any(|kw| {
+                        before.strip_suffix(kw).is_some_and(|head| {
+                            head.chars().next_back().is_none_or(|c| {
+                                c.is_ascii_whitespace() || matches!(c, '{' | '<' | '[' | ',')
+                            })
+                        })
+                    });
+                if !allowed {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn ret_type_from_call_prefix(prefix: &str) -> String {
@@ -432,6 +458,11 @@ fn ret_type_from_call_prefix(prefix: &str) -> String {
             && toks[idx + 1].chars().all(|c| c.is_ascii_digit())
         {
             idx += 2;
+        } else if toks[idx].starts_with("dereferenceable(")
+            || toks[idx].starts_with("dereferenceable_or_null(")
+            || toks[idx].starts_with("align(")
+        {
+            idx += 1;
         } else {
             break;
         }
@@ -733,10 +764,18 @@ fn try_inline(
                         })
                         .then_some(selected)
                 });
+                let caller_entry_label = parse_def_header(&f.header)
+                    .and_then(|sig| implicit_entry_block_id(&sig.params, &f.body));
                 let new_body = if targets.is_some() && selected_pointer.is_none() {
                     f.body
                 } else {
-                    inline_body_to_fixpoint(f.body, &internal, &mut counter, selected_pointer)?
+                    inline_body_to_fixpoint(
+                        f.body,
+                        &internal,
+                        &mut counter,
+                        selected_pointer,
+                        caller_entry_label.as_deref(),
+                    )?
                 };
                 out_items.push(Item::Func(FuncBlock {
                     header: f.header,
@@ -1015,13 +1054,21 @@ fn inline_body_to_fixpoint(
     internal: &HashMap<String, (DefSig, Vec<String>)>,
     counter: &mut usize,
     selected_pointer: Option<&str>,
+    caller_entry_label: Option<&str>,
 ) -> Option<Vec<String>> {
     let mut budget = 100_000usize;
     loop {
         let Some(idx) = find_inlinable_call(&body, internal, selected_pointer) else {
             return Some(body);
         };
-        body = inline_one(body, idx, internal, counter, selected_pointer.is_some())?;
+        body = inline_one(
+            body,
+            idx,
+            internal,
+            counter,
+            selected_pointer.is_some(),
+            caller_entry_label,
+        )?;
         budget -= 1;
         if budget == 0 {
             return None;
@@ -1053,6 +1100,7 @@ fn inline_one(
     internal: &HashMap<String, (DefSig, Vec<String>)>,
     counter: &mut usize,
     preserve_caller_cfg: bool,
+    caller_entry_label: Option<&str>,
 ) -> Option<Vec<String>> {
     let call = parse_call(&body[idx])?;
     let (sig, callee_body) = internal.get(&call.callee)?;
@@ -1144,7 +1192,8 @@ fn inline_one(
         renamed.push(rename_line(line, &value_map, &label_map));
     }
 
-    let bcall_label = enclosing_block_label(&body[..idx]);
+    let bcall_label = enclosing_block_label(&body[..idx])
+        .or_else(|| caller_entry_label.map(str::to_string));
     // The call's block ends in the continuation block now, so every edge it had leaves from there: phis naming it as a
     // predecessor are relabelled wherever they are, including loop headers above the call (a loop whose body was a
     // call kept its back-edge value under the old label, the emitter dropped it, and the loop never advanced: Blender
@@ -2132,23 +2181,48 @@ mod b52_equiv_tests {
 pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
     let inlined = try_inline(san_ll, None).unwrap_or_else(|| san_ll.to_string());
     let mut items = parse_items(&inlined)?;
-    let named_types = inlined.lines().filter_map(|line| {
-        let (name, definition) = line.split_once(" = type ")?;
-        Some((name.to_string(), super::parse::parse_type(definition).ok()?))
-    }).collect::<HashMap<_, _>>();
+    let mut named_types = HashMap::default();
+    let mut packed_types = HashSet::default();
+    for line in inlined.lines() {
+        let Some((name, definition)) = line.split_once(" = type ") else { continue };
+        let def = super::lex::strip_comment(definition).trim();
+        if def.starts_with("<{") {
+            packed_types.insert(name.trim().to_string());
+        }
+        if let Ok(ty) = super::parse::parse_type(def) {
+            named_types.insert(name.trim().to_string(), ty);
+        }
+    }
     let mut changed = inlined != san_ll;
     for item in &mut items {
         let Item::Func(f) = item else { continue };
         // a second round sees the objects the first one emptied of readers (the texture env) as write-only (#419)
         // a forwarded pointer can be the base of a further field address (#449), so each round re-spells addresses first
+        let mut final_canonicalize = true;
         for _ in 0..4 {
-            changed |= canonicalize_local_field_addresses_in(f, &named_types);
-            if !forward_object_fields_in(f, &named_types) {
+            let canonicalized = canonicalize_local_field_addresses_in(f, &named_types, &packed_types);
+            changed |= canonicalized;
+            let mut progressed = expand_local_struct_memcpys_in(f, &named_types, &packed_types);
+            if progressed {
+                changed = true;
+                changed |= canonicalize_local_field_addresses_in(f, &named_types, &packed_types);
+            }
+            if fold_single_value_phis_in(f) {
+                changed = true;
+                progressed = true;
+            }
+            if forward_object_fields_in(f, &named_types) {
+                changed = true;
+                progressed = true;
+            }
+            if !progressed {
+                final_canonicalize = canonicalized;
                 break;
             }
-            changed = true;
         }
-        changed |= canonicalize_local_field_addresses_in(f, &named_types);
+        if final_canonicalize {
+            changed |= canonicalize_local_field_addresses_in(f, &named_types, &packed_types);
+        }
         if fold_switches_to_branches_in(f) {
             changed = true;
         }
@@ -2236,11 +2310,16 @@ fn fold_switches_to_branches_in(f: &mut FuncBlock) -> bool {
         // so their entries for the switch block are renamed. MPS's depthwise convolution (Geekbench) inlines a switch
         // whose case 7 falls through into case 8 and whose default merges with a phi; left a switch, the structurizer
         // found no merge for it.
+        let params = parse_def_header(&f.header).map(|s| s.params).unwrap_or_default();
         let switch_block = f.body[..i]
             .iter()
             .rev()
             .find_map(|l| block_label_id(l).map(str::to_string))
-            .or_else(|| (!f.body[..i].iter().any(|l| block_label_id(l).is_some())).then(|| "entry".to_string()));
+            .or_else(|| {
+                (!f.body[..i].iter().any(|l| block_label_id(l).is_some())).then(|| {
+                    implicit_entry_block_id(&params, &f.body).unwrap_or_else(|| "entry".to_string())
+                })
+            });
         let default_phi_edge = groups.len() > 1 && target_has_phi(&f.body, &default);
         if default_phi_edge && switch_block.is_none() {
             i = end + 1;
@@ -2430,7 +2509,7 @@ fn split_sampler_phi_samples_in(f: &mut FuncBlock) -> bool {
                 && after.is_some_and(|a| a.starts_with(',') || a.starts_with(')'))
         };
         if incoming.is_empty()
-            || !(2..=8).contains(&samplers.len())
+            || !(2..=16).contains(&samplers.len())
             || samplers.iter().any(|v| !(v.starts_with('@') || dominating.contains(v)))
             || uses.is_empty()
             || !uses.iter().all(|&j| use_ok(j))
@@ -2481,6 +2560,312 @@ fn split_sampler_phi_samples_in(f: &mut FuncBlock) -> bool {
     changed
 }
 
+fn resolve_named_type<'a>(
+    mut ty: &'a super::ir::LlType,
+    named: &'a HashMap<String, super::ir::LlType>,
+) -> Option<&'a super::ir::LlType> {
+    for _ in 0..32 {
+        match ty {
+            super::ir::LlType::Named(name) => ty = named.get(name)?,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn type_member(
+    ty: &super::ir::LlType,
+    index: i64,
+    named: &HashMap<String, super::ir::LlType>,
+) -> Option<(bool, super::ir::LlType)> {
+    let index = usize::try_from(index).ok()?;
+    match resolve_named_type(ty, named)? {
+        super::ir::LlType::Struct(fields) => fields.get(index).map(|t| (true, t.clone())),
+        super::ir::LlType::Array(element, count) if index < *count as usize => {
+            Some((false, (**element).clone()))
+        }
+        _ => None,
+    }
+}
+
+fn same_layout_ty(
+    a: &super::ir::LlType,
+    b: &super::ir::LlType,
+    named: &HashMap<String, super::ir::LlType>,
+    depth: u32,
+) -> bool {
+    use super::ir::LlType;
+    if a == b {
+        return true;
+    }
+    if depth > 16 {
+        return false;
+    }
+    match (resolve_named_type(a, named), resolve_named_type(b, named)) {
+        (Some(LlType::Struct(x)), Some(LlType::Struct(y))) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(p, q)| same_layout_ty(p, q, named, depth + 1))
+        }
+        (Some(LlType::Array(x, n)), Some(LlType::Array(y, m))) => {
+            n == m && same_layout_ty(x, y, named, depth + 1)
+        }
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn type_layout_size_align(
+    ty: &super::ir::LlType,
+    named: &HashMap<String, super::ir::LlType>,
+    packed: &HashSet<String>,
+    depth: u32,
+) -> Option<(u64, u64)> {
+    use super::ir::LlType;
+    if depth > 16 {
+        return None;
+    }
+    match ty {
+        LlType::Named(name) => {
+            if packed.contains(name) {
+                return None;
+            }
+            type_layout_size_align(named.get(name)?, named, packed, depth + 1)
+        }
+        LlType::Ptr(_) => Some((8, 8)),
+        LlType::Int(8) => Some((1, 1)),
+        LlType::Int(16) => Some((2, 2)),
+        LlType::Int(32) => Some((4, 4)),
+        LlType::Int(64) => Some((8, 8)),
+        LlType::Float => Some((4, 4)),
+        LlType::Array(elem, count) => {
+            let (sz, al) = type_layout_size_align(elem, named, packed, depth + 1)?;
+            Some((sz.checked_mul(*count as u64)?, al))
+        }
+        LlType::Struct(fields) => {
+            if fields.is_empty() {
+                return None;
+            }
+            let mut offset = 0u64;
+            let mut max_align = 1u64;
+            for field in fields {
+                let (sz, al) = type_layout_size_align(field, named, packed, depth + 1)?;
+                let rem = offset % al;
+                if rem != 0 {
+                    offset = offset.checked_add(al - rem)?;
+                }
+                offset = offset.checked_add(sz)?;
+                max_align = max_align.max(al);
+            }
+            let rem = offset % max_align;
+            if rem != 0 {
+                offset = offset.checked_add(max_align - rem)?;
+            }
+            Some((offset, max_align))
+        }
+        _ => None,
+    }
+}
+
+fn byte_offset_path(
+    ty: &super::ir::LlType,
+    offset: u64,
+    named: &HashMap<String, super::ir::LlType>,
+    packed: &HashSet<String>,
+    depth: u32,
+) -> Option<(Vec<(bool, i64)>, super::ir::LlType)> {
+    use super::ir::LlType;
+    if depth > 16 {
+        return None;
+    }
+    if offset == 0 {
+        return Some((Vec::new(), ty.clone()));
+    }
+    match ty {
+        LlType::Named(name) => {
+            if packed.contains(name) {
+                return None;
+            }
+            byte_offset_path(named.get(name)?, offset, named, packed, depth + 1)
+        }
+        LlType::Struct(fields) => {
+            let mut cur = 0u64;
+            for (idx, field) in fields.iter().enumerate() {
+                let (sz, al) = type_layout_size_align(field, named, packed, depth + 1)?;
+                let rem = cur % al;
+                if rem != 0 {
+                    cur = cur.checked_add(al - rem)?;
+                }
+                let end = cur.checked_add(sz)?;
+                if offset >= cur && offset < end {
+                    let (mut sub, leaf) =
+                        byte_offset_path(field, offset - cur, named, packed, depth + 1)?;
+                    let mut path = Vec::with_capacity(1 + sub.len());
+                    path.push((true, idx as i64));
+                    path.append(&mut sub);
+                    return Some((path, leaf));
+                }
+                cur = end;
+            }
+            None
+        }
+        LlType::Array(elem, count) => {
+            let (sz, _) = type_layout_size_align(elem, named, packed, depth + 1)?;
+            if sz == 0 {
+                return None;
+            }
+            let idx = offset / sz;
+            if idx >= *count as u64 {
+                return None;
+            }
+            let (mut sub, leaf) = byte_offset_path(elem, offset % sz, named, packed, depth + 1)?;
+            let mut path = Vec::with_capacity(1 + sub.len());
+            path.push((false, idx as i64));
+            path.append(&mut sub);
+            Some((path, leaf))
+        }
+        _ => None,
+    }
+}
+
+fn zero_pointer_path(
+    ty: &super::ir::LlType,
+    named: &HashMap<String, super::ir::LlType>,
+) -> Option<(Vec<(bool, i64)>, super::ir::LlType)> {
+    let mut path = Vec::new();
+    let mut cur = ty.clone();
+    for _ in 0..16 {
+        if matches!(resolve_named_type(&cur, named), Some(super::ir::LlType::Ptr(_))) {
+            return Some((path, cur));
+        }
+        let (is_struct, first) = type_member(&cur, 0, named)?;
+        path.push((is_struct, 0));
+        cur = first;
+    }
+    None
+}
+
+fn render_gep_indices(path: &[(bool, i64)]) -> String {
+    let mut out = String::from("i64 0");
+    for (is_struct, index) in path {
+        out.push_str(if *is_struct { ", i32 " } else { ", i64 " });
+        out.push_str(&index.to_string());
+    }
+    out
+}
+
+fn strip_gep_metadata<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
+    let mut end = parts.len();
+    while end > 0 && parts[end - 1].trim().starts_with('!') {
+        end -= 1;
+    }
+    &parts[..end]
+}
+
+fn strip_gep_prefix(rest: &str) -> Option<(bool, &str)> {
+    let mut tail = rest.strip_prefix("getelementptr ")?;
+    let mut inbounds = false;
+    loop {
+        if let Some(after) = tail.strip_prefix("inbounds ") {
+            inbounds = true;
+            tail = after;
+        } else if let Some(after) = tail.strip_prefix("nuw ").or_else(|| tail.strip_prefix("nusw ")) {
+            tail = after;
+        } else {
+            break;
+        }
+    }
+    Some((inbounds, tail))
+}
+
+fn ll_type_to_ir(
+    ty: &super::ir::LlType,
+    named: &HashMap<String, super::ir::LlType>,
+) -> Option<String> {
+    use super::ir::LlType;
+    match resolve_named_type(ty, named)? {
+        LlType::Ptr(0) => Some("ptr".to_string()),
+        LlType::Ptr(as_num) => Some(format!("ptr addrspace({as_num})")),
+        LlType::Int(bits) => Some(format!("i{bits}")),
+        LlType::Float => Some("float".to_string()),
+        _ => None,
+    }
+}
+
+fn flatten_leaf_fields(
+    ty: &super::ir::LlType,
+    named: &HashMap<String, super::ir::LlType>,
+    packed: &HashSet<String>,
+    prefix: &mut Vec<(bool, i64)>,
+    out: &mut Vec<(Vec<(bool, i64)>, super::ir::LlType)>,
+    depth: u32,
+) -> bool {
+    use super::ir::LlType;
+    if depth > 16 || out.len() > 32 {
+        return false;
+    }
+    match ty {
+        LlType::Named(name) => {
+            if packed.contains(name) {
+                return false;
+            }
+            let Some(resolved) = named.get(name) else { return false };
+            flatten_leaf_fields(resolved, named, packed, prefix, out, depth + 1)
+        }
+        LlType::Struct(fields) => {
+            if fields.is_empty() {
+                return false;
+            }
+            for (idx, field) in fields.iter().enumerate() {
+                prefix.push((true, idx as i64));
+                if !flatten_leaf_fields(field, named, packed, prefix, out, depth + 1) {
+                    prefix.pop();
+                    return false;
+                }
+                prefix.pop();
+            }
+            true
+        }
+        LlType::Array(elem, count) => {
+            let count = *count as usize;
+            if count == 0 || count > 32 {
+                return false;
+            }
+            for idx in 0..count {
+                prefix.push((false, idx as i64));
+                if !flatten_leaf_fields(elem, named, packed, prefix, out, depth + 1) {
+                    prefix.pop();
+                    return false;
+                }
+                prefix.pop();
+            }
+            true
+        }
+        LlType::Ptr(_) | LlType::Int(8 | 16 | 32 | 64) | LlType::Float => {
+            if out.len() >= 32 {
+                return false;
+            }
+            out.push((prefix.clone(), ty.clone()));
+            true
+        }
+        _ => false,
+    }
+}
+
+// LLVM sign-extends GEP indices. Keep ambiguous constants such as i8 128
+// out of both address rewriting and the proof that two fields are disjoint.
+fn constant_gep_index(text: &str) -> Option<i64> {
+    let mut words = text.split_whitespace();
+    let width = words.next()?.strip_prefix('i')?.parse::<u32>().ok()?;
+    let value = words.next()?.parse::<i64>().ok()?;
+    if words.next().is_some() || !(1..=64).contains(&width) {
+        return None;
+    }
+    let shift = 64 - width;
+    ((value << shift) >> shift == value).then_some(value)
+}
+
 /// A field of a local object written through one spelling of its address and read through another is still one field.
 /// Metal's front end does both for ANGLE's texture environments once the helper that reads them is inlined (#449): the
 /// entry stores a sampler-array element's address through `bitcast ptr (getelementptr %Envs, %envs, 0, 1, 0, 0, 1) to
@@ -2499,7 +2884,11 @@ fn split_sampler_phi_samples_in(f: &mut FuncBlock) -> bool {
 /// address), so that `0, 1` and `0, 1, 0, 0, 0` name one field. A chained GEP is composed only when its first index is 0
 /// and its source type has the layout of the type at that address, of one of its first members, or of a struct whose
 /// first members lead to it through the GEP's own zero indices; anything else is left as written.
-fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<String, super::ir::LlType>) -> bool {
+fn canonicalize_local_field_addresses_in(
+    f: &mut FuncBlock,
+    named: &HashMap<String, super::ir::LlType>,
+    packed: &HashSet<String>,
+) -> bool {
     use super::ir::LlType;
     struct Addr {
         root: String,
@@ -2508,84 +2897,26 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
         ty: LlType,
         inbounds: bool,
     }
-    fn resolve<'a>(mut ty: &'a LlType, named: &'a HashMap<String, LlType>) -> Option<&'a LlType> {
-        for _ in 0..32 {
-            match ty {
-                LlType::Named(name) => ty = named.get(name)?,
-                other => return Some(other),
-            }
-        }
-        None
-    }
-    fn member(ty: &LlType, index: i64, named: &HashMap<String, LlType>) -> Option<(bool, LlType)> {
-        let index = usize::try_from(index).ok()?;
-        match resolve(ty, named)? {
-            LlType::Struct(fields) => fields.get(index).map(|t| (true, t.clone())),
-            LlType::Array(element, count) if index < *count as usize => Some((false, (**element).clone())),
-            _ => None,
-        }
-    }
-    fn same_layout(a: &LlType, b: &LlType, named: &HashMap<String, LlType>, depth: u32) -> bool {
-        if a == b {
-            return true;
-        }
-        if depth > 16 {
-            return false;
-        }
-        match (resolve(a, named), resolve(b, named)) {
-            (Some(LlType::Struct(x)), Some(LlType::Struct(y))) => {
-                x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_layout(p, q, named, depth + 1))
-            }
-            (Some(LlType::Array(x, n)), Some(LlType::Array(y, m))) => n == m && same_layout(x, y, named, depth + 1),
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        }
-    }
     fn render(addr: &Addr) -> String {
-        let mut out = format!(
-            "getelementptr {}{}, ptr {}, i64 0",
+        format!(
+            "getelementptr {}{}, ptr {}, {}",
             if addr.inbounds { "inbounds " } else { "" },
             addr.root_ty,
-            addr.root
-        );
-        for (is_struct, index) in &addr.path {
-            out.push_str(if *is_struct { ", i32 " } else { ", i64 " });
-            out.push_str(&index.to_string());
-        }
-        out
+            addr.root,
+            render_gep_indices(&addr.path)
+        )
     }
-    fn constant_indices(text: &str) -> Option<Vec<i64>> {
-        text.split(',')
-            .map(|index| {
-                let mut words = index.split_whitespace();
-                let ty = words.next()?;
-                let value = words.next()?;
-                (ty.starts_with('i') && words.next().is_none()).then(|| value.parse::<i64>().ok()).flatten()
-            })
-            .collect()
-    }
-    // used, and only as the address of a pointer load or store, never as the stored value
-    let pointer_access_only = |body: &[String], name: &str| {
+    // Fallback for non-run SSA names (e.g. quoted or containing '-' / '$').
+    let pointer_access_only_slow = |body: &[String], name: &str| {
         let mut uses = body
             .iter()
             .map(|line| super::lex::strip_comment(line).trim())
             .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
             .peekable();
-        uses.peek().is_some() && uses.all(|t| {
-            if let Some((_, rest)) = t.split_once(" = ") {
-                if let Some(load) = rest.strip_prefix("load ") {
-                    return load.starts_with("ptr") && load.rsplit_once(", ptr ").is_some_and(|(ty, address)| {
-                        !mentions(ty, name) && address.split(',').next().unwrap_or("").trim() == name
-                    });
-                }
-                return false;
-            }
-            t.strip_prefix("store ").and_then(|stored| stored.rsplit_once(", ptr ")).is_some_and(|(value, address)| {
-                value.starts_with("ptr") && !mentions(value, name) && address.split(',').next().unwrap_or("").trim() == name
-            })
-        })
+        uses.peek().is_some() && uses.all(|t| pointer_access_target(t) == Some(name))
     };
 
+    let mut pointer_access_index = None;
     let mut addrs: HashMap<String, Addr> = HashMap::default();
     // byval parameters: `ptr byval([2 x ptr addrspace(2)]) %5`
     // the parameter list opens after the function's name, not inside a return type such as `ptr addrspace(2)`
@@ -2634,85 +2965,87 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
         let derived = if let Some(cast) = rest.strip_prefix("bitcast ptr ") {
             let Some(base) = cast.strip_suffix(" to ptr").map(str::trim) else { continue };
             let Some(base) = addrs.get(base) else { continue };
-            if base.path.is_empty() {
-                continue; // the object itself, as lifetime markers take it
-            }
             Addr { root: base.root.clone(), root_ty: base.root_ty.clone(), path: base.path.clone(), ty: base.ty.clone(), inbounds: base.inbounds }
         } else {
-            let (inbounds, gep) = match rest.strip_prefix("getelementptr inbounds ") {
-                Some(gep) => (true, gep),
-                None => match rest.strip_prefix("getelementptr ") {
-                    Some(gep) => (false, gep),
-                    None => continue,
-                },
-            };
+            let Some((inbounds, gep)) = strip_gep_prefix(rest) else { continue };
             // `<source type>, ptr %base, <indices>`, split at the top level: a literal struct type has commas of its own
             let parts = split_top_level_commas(gep);
-            let [source_text, base, indices @ ..] = parts.as_slice() else { continue };
+            let [source_text, base, raw_indices @ ..] = parts.as_slice() else { continue };
             let Some(base) = base.trim().strip_prefix("ptr ").and_then(|base| addrs.get(base.trim())) else { continue };
             let Ok(source) = super::parse::parse_type(source_text.trim()) else { continue };
-            let Some(indices) = constant_indices(&indices.join(",")) else { continue };
-            if indices.first() != Some(&0) {
+            let raw_indices = strip_gep_metadata(raw_indices);
+            let Some(indices) = raw_indices.iter().map(|s| constant_gep_index(s)).collect::<Option<Vec<_>>>() else {
                 continue;
-            }
-            // The source type sits at the base address when it has the layout of the type there or of one of its first
-            // members, or when it is a struct whose first members lead down to one of those, the GEP's own leading
-            // zero indices stepping back down to it (`getelementptr %"metal::sampler", %element, 0, 0`).
-            let mut wrappers = vec![source.clone()];
-            while wrappers.len() < 16 {
-                let Some((_, first)) = member(wrappers.last().unwrap(), 0, named) else { break };
-                wrappers.push(first);
-            }
-            let mut path = base.path.clone();
-            let mut ty = base.ty.clone();
-            let mut matched = false;
-            let mut skip = 0;
-            'descend: for _ in 0..16 {
-                for (depth, wrapper) in wrappers.iter().enumerate() {
-                    if same_layout(&ty, wrapper, named, 0) {
-                        if indices.len() > depth && indices[1..=depth].iter().all(|index| *index == 0) {
-                            matched = true;
-                            skip = depth;
+            };
+            if source == LlType::Int(8) && indices.len() == 1 && indices[0] >= 0 && !base.root_ty.contains("<{") {
+                let Some((mut sub_path, sub_ty)) = byte_offset_path(&base.ty, indices[0] as u64, named, packed, 0) else {
+                    continue;
+                };
+                let mut path = base.path.clone();
+                path.append(&mut sub_path);
+                Addr { root: base.root.clone(), root_ty: base.root_ty.clone(), path, ty: sub_ty, inbounds: inbounds && base.inbounds }
+            } else {
+                if indices.first() != Some(&0) {
+                    continue;
+                }
+                // The source type sits at the base address when it has the layout of the type there or of one of its first
+                // members, or when it is a struct whose first members lead down to one of those, the GEP's own leading
+                // zero indices stepping back down to it (`getelementptr %"metal::sampler", %element, 0, 0`).
+                let mut wrappers = vec![source.clone()];
+                while wrappers.len() < 16 {
+                    let Some((_, first)) = type_member(wrappers.last().unwrap(), 0, named) else { break };
+                    wrappers.push(first);
+                }
+                let mut path = base.path.clone();
+                let mut ty = base.ty.clone();
+                let mut matched = false;
+                let mut skip = 0;
+                'descend: for _ in 0..16 {
+                    for (depth, wrapper) in wrappers.iter().enumerate() {
+                        if same_layout_ty(&ty, wrapper, named, 0) {
+                            if indices.len() > depth && indices[1..=depth].iter().all(|index| *index == 0) {
+                                matched = true;
+                                skip = depth;
+                            }
+                            break 'descend;
                         }
-                        break 'descend;
+                    }
+                    let Some((is_struct, first)) = type_member(&ty, 0, named) else { break };
+                    path.push((is_struct, 0));
+                    ty = first;
+                }
+                if !matched {
+                    continue;
+                }
+                let mut ok = true;
+                for index in &indices[1 + skip..] {
+                    match type_member(&ty, *index, named) {
+                        Some((is_struct, next)) => {
+                            path.push((is_struct, *index));
+                            ty = next;
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
-                let Some((is_struct, first)) = member(&ty, 0, named) else { break };
-                path.push((is_struct, 0));
-                ty = first;
-            }
-            if !matched {
-                continue;
-            }
-            let mut ok = true;
-            for index in &indices[1 + skip..] {
-                match member(&ty, *index, named) {
-                    Some((is_struct, next)) => {
-                        path.push((is_struct, *index));
-                        ty = next;
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
+                if !ok {
+                    continue;
                 }
+                Addr { root: base.root.clone(), root_ty: base.root_ty.clone(), path, ty, inbounds: inbounds && base.inbounds }
             }
-            if !ok {
-                continue;
-            }
-            Addr { root: base.root.clone(), root_ty: base.root_ty.clone(), path, ty, inbounds: inbounds && base.inbounds }
         };
         let mut canonical = derived;
-        if pointer_access_only(&f.body, name) {
-            let mut path = canonical.path.clone();
-            let mut ty = canonical.ty.clone();
-            while !matches!(resolve(&ty, named), Some(LlType::Ptr(_))) {
-                let Some((is_struct, first)) = member(&ty, 0, named) else { break };
-                path.push((is_struct, 0));
-                ty = first;
-            }
-            if matches!(resolve(&ty, named), Some(LlType::Ptr(_))) {
-                canonical.path = path;
+        // A root cast used for lifetime markers must still name the whole object.
+        if let Some((mut path, ty)) = zero_pointer_path(&canonical.ty, named) {
+            if !path.is_empty() && if is_mention_run(name) {
+                pointer_access_index.get_or_insert_with(|| build_pointer_access_index(&f.body))
+                    .get(name).copied().unwrap_or(false)
+            } else {
+                pointer_access_only_slow(&f.body, name)
+            } {
+                canonical.path.append(&mut path);
                 canonical.ty = ty;
             }
         }
@@ -2731,243 +3064,550 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
     changed
 }
 
-fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, super::ir::LlType>) -> bool {
-    let first_label = f
-        .body
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, line)| super::lex::strip_comment(line).trim().ends_with(':'))
-        .map(|(i, _)| i)
-        .unwrap_or(f.body.len());
+fn resolve_alias_map<'a>(mut cur: &'a str, aliases: &'a HashMap<String, String>) -> &'a str {
+    for _ in 0..8 {
+        match aliases.get(cur) {
+            Some(next) => cur = next.as_str(),
+            None => break,
+        }
+    }
+    cur
+}
+
+fn owner_of_local<'a>(
+    name: &'a str,
+    allocas: &'a HashSet<String>,
+    field_of: &'a HashMap<String, (String, String)>,
+    bitcast_alias: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let base = resolve_alias_map(name, bitcast_alias);
+    if allocas.contains(base) {
+        Some(base)
+    } else {
+        field_of.get(base).map(|(root, _)| root.as_str())
+    }
+}
+
+/// Expands a non-volatile constant-length `@llvm.memcpy` between two local pointer-bearing structs of matching
+/// layout into field-by-field GEPs, loads, and stores so field forwarding can see through aggregate copies.
+fn expand_local_struct_memcpys_in(
+    f: &mut FuncBlock,
+    named: &HashMap<String, super::ir::LlType>,
+    packed: &HashSet<String>,
+) -> bool {
+    use super::ir::LlType;
+    if !f.body.iter().any(|line| line.contains("@llvm.memcpy.")) {
+        return false;
+    }
+    let mut roots: HashMap<String, (String, LlType)> = HashMap::default();
     let mut allocas: HashSet<String> = HashSet::default();
+    if let Some(params) = f
+        .header
+        .find(" @")
+        .and_then(|at| f.header[at..].find('(').map(|open| at + open))
+        .and_then(|open| matching_paren(&f.header, open).map(|close| &f.header[open + 1..close]))
+    {
+        for chunk in split_top_level_commas(params) {
+            let Some(at) = chunk.find("byval(") else { continue };
+            let open = at + "byval".len();
+            let Some(close) = matching_paren(chunk, open) else { continue };
+            let ty_text = chunk[open + 1..close].trim();
+            if ty_text.contains("<{") {
+                continue;
+            }
+            if let (Some(name), Ok(ty)) = (last_local_token(chunk), super::parse::parse_type(ty_text)) {
+                roots.insert(name.to_string(), (ty_text.to_string(), ty));
+            }
+        }
+    }
+    let mut aliases: HashMap<String, String> = HashMap::default();
     for line in &f.body {
-        let t = line.trim();
-        if let Some((name, rest)) = t.split_once(" = ") {
-            if rest.starts_with("alloca ") && name.starts_with('%') {
+        let t = super::lex::strip_comment(line).trim();
+        let Some((name, rest)) = t.split_once(" = ") else { continue };
+        if !name.starts_with('%') {
+            continue;
+        }
+        if let Some(allocated) = rest.strip_prefix("alloca ") {
+            let ty_text = allocated.split(", align ").next().unwrap_or(allocated).trim();
+            if allocated.contains(", i32 ") || allocated.contains(", i64 ") || ty_text.contains("<{") {
+                continue;
+            }
+            if let Ok(ty) = super::parse::parse_type(ty_text) {
                 allocas.insert(name.to_string());
+                roots.insert(name.to_string(), (ty_text.to_string(), ty));
+            }
+        } else if let Some(cast) = rest.strip_prefix("bitcast ptr ") {
+            if let Some(src) = cast.strip_suffix(" to ptr").map(str::trim) {
+                let mut cur = src;
+                for _ in 0..8 {
+                    match aliases.get(cur) {
+                        Some(next) => cur = next.as_str(),
+                        None => break,
+                    }
+                }
+                if roots.contains_key(cur) {
+                    aliases.insert(name.to_string(), cur.to_string());
+                }
             }
         }
     }
     if allocas.is_empty() {
         return false;
     }
-    // field pointers: %g = getelementptr inbounds <T>, ptr %alloca, <indices>  ->  (alloca, indices)
+    // Pick a namespace once and expand copies in a single pass. Repeated
+    // per-copy collision scans and Vec::splice would scale quadratically.
+    let mut prefix = "%.mc".to_string();
+    while f.header.contains(&prefix) || f.body.iter().any(|line| line.contains(&prefix)) {
+        prefix.push('_');
+    }
+    let mut expanded = Vec::new();
+    let mut start = 0;
+    for (i, line) in f.body.iter().enumerate() {
+        if !line.contains("@llvm.memcpy.") {
+            continue;
+        }
+        let Some(call) = parse_call(super::lex::strip_comment(line)) else {
+            continue;
+        };
+        if call.result.is_some()
+            || !call.callee.starts_with("@llvm.memcpy.")
+            || call.args.len() != 4
+            || call.args[3] != "false"
+        {
+            continue;
+        }
+        let Ok(len) = call.args[2].parse::<u64>() else {
+            continue;
+        };
+        let dst_root = resolve_alias_map(&call.args[0], &aliases).to_string();
+        let src_root = resolve_alias_map(&call.args[1], &aliases).to_string();
+        if dst_root == src_root || !allocas.contains(&dst_root) {
+            continue;
+        }
+        let (Some((dst_ty_text, dst_ty)), Some((src_ty_text, src_ty))) =
+            (roots.get(&dst_root), roots.get(&src_root))
+        else {
+            continue;
+        };
+        if dst_ty != src_ty
+            || type_layout_size_align(dst_ty, named, packed, 0).map(|(sz, _)| sz) != Some(len)
+        {
+            continue;
+        }
+        let mut prefix_path = Vec::new();
+        let mut leaves = Vec::new();
+        if !flatten_leaf_fields(dst_ty, named, packed, &mut prefix_path, &mut leaves, 0)
+            || leaves.is_empty()
+            // A typed copy leaves padding unchanged. Only lower a complete,
+            // padding-free object whose bytes are all covered by leaf fields.
+            || leaves.iter().try_fold(0u64, |sum, (_, t)| {
+                sum.checked_add(type_layout_size_align(t, named, packed, 0)?.0)
+            }) != Some(len)
+            || !leaves
+                .iter()
+                .any(|(_, t)| matches!(resolve_named_type(t, named), Some(LlType::Ptr(_))))
+        {
+            continue;
+        }
+        let Some(ir_tys): Option<Vec<String>> = leaves
+            .iter()
+            .map(|(_, t)| ll_type_to_ir(t, named))
+            .collect()
+        else {
+            continue;
+        };
+        let indent = leading_ws(line);
+        let pfx = format!("{prefix}{i}.");
+        expanded.extend_from_slice(&f.body[start..i]);
+        start = i + 1;
+        for (k, ((path, _), ir_ty)) in leaves.iter().zip(ir_tys.iter()).enumerate() {
+            let idx_str = render_gep_indices(path);
+            expanded.push(format!(
+                "{indent}{pfx}s{k} = getelementptr inbounds {src_ty_text}, ptr {src_root}, {idx_str}"
+            ));
+            expanded.push(format!("{indent}{pfx}v{k} = load {ir_ty}, ptr {pfx}s{k}, align 1"));
+            expanded.push(format!(
+                "{indent}{pfx}d{k} = getelementptr inbounds {dst_ty_text}, ptr {dst_root}, {idx_str}"
+            ));
+            expanded.push(format!("{indent}store {ir_ty} {pfx}v{k}, ptr {pfx}d{k}, align 1"));
+        }
+    }
+    if start == 0 {
+        return false;
+    }
+    expanded.extend(f.body.drain(start..));
+    f.body = expanded;
+    true
+}
+
+fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, super::ir::LlType>) -> bool {
+    let mut entry_seen = false;
+    let mut first_label = f.body.len();
+    for (i, line) in f.body.iter().enumerate() {
+        let t = super::lex::strip_comment(line).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.ends_with(':') {
+            if entry_seen {
+                first_label = i;
+                break;
+            }
+            entry_seen = true;
+            continue;
+        }
+        entry_seen = true;
+    }
+    let mut allocas: HashSet<String> = HashSet::default();
+    // Single-object allocas whose offset-0 member chain reaches a pointer field:
+    // bare `%alloca` loads/stores target the same canonical field as a zero-index GEP.
+    let mut alloca_zero_key: HashMap<String, (String, String, Vec<i64>, String)> = HashMap::default();
+    for line in &f.body {
+        let t = super::lex::strip_comment(line).trim();
+        if let Some((name, rest)) = t.split_once(" = ") {
+            if name.starts_with('%') {
+                if let Some(allocated) = rest.strip_prefix("alloca ") {
+                    allocas.insert(name.to_string());
+                    let ty_text = allocated.split(", align ").next().unwrap_or(allocated).trim();
+                    if !allocated.contains(", i32 ") && !allocated.contains(", i64 ") {
+                        if let Ok(ty) = super::parse::parse_type(ty_text) {
+                            if let Some((path, _)) = zero_pointer_path(&ty, named_types) {
+                                let indices = render_gep_indices(&path);
+                                let mut full_path = Vec::with_capacity(1 + path.len());
+                                full_path.push(0);
+                                full_path.extend(path.iter().map(|(_, idx)| *idx));
+                                alloca_zero_key.insert(
+                                    name.to_string(),
+                                    (name.to_string(), indices, full_path, ty_text.to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if allocas.is_empty() {
+        return false;
+    }
+    // field pointers: %g = getelementptr [inbounds] <T>, ptr %alloca, <indices> -> (alloca, indices)
+    // plus no-op `bitcast ptr %x to ptr` aliases of allocas or field pointers.
     let mut field_of: HashMap<String, (String, String)> = HashMap::default();
+    let mut field_source_type: HashMap<String, String> = HashMap::default();
+    let mut bitcast_alias: HashMap<String, String> = HashMap::default();
     for line in &f.body {
-        let t = line.trim();
+        let t = super::lex::strip_comment(line).trim();
         let Some((name, rest)) = t.split_once(" = ") else { continue };
-        let Some(rest) = rest.strip_prefix("getelementptr inbounds ").or_else(|| rest.strip_prefix("getelementptr ")) else { continue };
-        let Some(pos) = rest.find(", ptr %") else { continue };
-        let after = &rest[pos + 6..];
-        let (base, indices) = after.split_once(',').map(|(b, i)| (b.trim(), i.trim())).unwrap_or((after.trim(), ""));
-        if allocas.contains(base) && !indices.contains('%') {
-            field_of.insert(name.to_string(), (base.to_string(), indices.to_string()));
+        if !name.starts_with('%') {
+            continue;
+        }
+        if let Some(cast) = rest.strip_prefix("bitcast ptr ") {
+            if let Some(src) = cast.strip_suffix(" to ptr").map(str::trim) {
+                let mut cur = src;
+                for _ in 0..8 {
+                    match bitcast_alias.get(cur) {
+                        Some(next) => cur = next.as_str(),
+                        None => break,
+                    }
+                }
+                if allocas.contains(cur) || field_of.contains_key(cur) {
+                    bitcast_alias.insert(name.to_string(), cur.to_string());
+                }
+            }
+            continue;
+        }
+        let Some((_, gep)) = strip_gep_prefix(rest) else { continue };
+        let parts = split_top_level_commas(gep);
+        let [source_text, base_part, raw_indices @ ..] = parts.as_slice() else { continue };
+        let Some(base_raw) = base_part.trim().strip_prefix("ptr ").map(str::trim) else { continue };
+        let mut base = base_raw;
+        for _ in 0..8 {
+            match bitcast_alias.get(base) {
+                Some(next) => base = next.as_str(),
+                None => break,
+            }
+        }
+        let clean_indices = strip_gep_metadata(raw_indices)
+            .iter()
+            .map(|s| s.trim())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if allocas.contains(base) && !clean_indices.is_empty() && !clean_indices.contains('%') {
+            field_of.insert(name.to_string(), (base.to_string(), clean_indices));
+            field_source_type.insert(name.to_string(), source_text.trim().to_string());
         }
     }
-    // write-only allocas: once the callee is inlined, ANGLE's texture-env object only receives the addresses of the
-    // texture and sampler locals and is never read. Storing an address into such an object is not an escape; counted as
-    // one, the sampler local kept its load, the emitter lost the store of the sampler handle, and the shader read its
-    // sampler index through a null address (a GPU MMU fault in Chrome WebGL2, #419; patch by eisda).
-    let write_only: HashSet<String> = allocas
-        .iter()
-        .filter(|a| {
-            let fields: Vec<&String> = field_of.iter().filter(|(_, (b, _))| b == *a).map(|(g, _)| g).collect();
-            let mut casts: Vec<String> = Vec::new();
-            for line in &f.body {
-                let t = line.trim();
-                if !mentions(t, a) {
-                    continue;
-                }
-                let Some((name, rest)) = t.split_once(" = ") else { return false };
-                if name == a.as_str() && rest.starts_with("alloca ") {
-                    continue;
-                }
-                if field_of.get(name).is_some_and(|(b, _)| b == *a) {
-                    continue;
-                }
-                if rest.starts_with("bitcast ptr ") && rest.ends_with(" to ptr") {
-                    casts.push(name.to_string());
-                    continue;
-                }
-                return false;
-            }
-            f.body.iter().all(|line| {
-                let t = line.trim();
-                let field_ok = fields.iter().all(|g| {
-                    !mentions(t, g)
-                        || t.split_once(" = ").is_some_and(|(n, _)| n == g.as_str())
-                        || t.strip_prefix("store ").and_then(|s| s.rsplit_once(", ptr ")).is_some_and(|(v, addr)| {
-                            !mentions(v, g) && addr.split(',').next().unwrap_or("").trim() == g.as_str()
-                        })
-                });
-                let cast_ok = casts.iter().all(|c| {
-                    !mentions(t, c)
-                        || t.split_once(" = ").is_some_and(|(n, _)| n == c.as_str())
-                        || t.contains("@llvm.lifetime.")
-                });
-                field_ok && cast_ok
+    let resolve_field_key = |addr: &str| -> Option<(String, String)> {
+        let base = resolve_alias_map(addr, &bitcast_alias);
+        if let Some(key) = field_of.get(base) {
+            return Some(key.clone());
+        }
+        alloca_zero_key
+            .get(base)
+            .map(|(root, indices, _, _)| (root.clone(), indices.clone()))
+    };
+    let is_store_dest_only = |t: &str, target: &str| -> bool {
+        t.strip_prefix("store ")
+            .and_then(|s| s.rsplit_once(", ptr "))
+            .is_some_and(|(v, addr)| {
+                !mentions(v, target) && addr.split(',').next().unwrap_or("").trim() == target
             })
-        })
-        .cloned()
-        .collect();
-    // escapes: an alloca or one of its fields handed to anything but a store/load address or a lifetime marker
-    let mut escaped: HashSet<String> = HashSet::default();
-    for line in &f.body {
-        let t = line.trim();
-        if t.contains("call ") && !t.contains("@llvm.lifetime.") {
-            for a in &allocas {
-                if mentions(t, a) {
-                    escaped.insert(a.clone());
-                }
-            }
-            for (g, (a, _)) in &field_of {
-                if mentions(t, g) {
-                    escaped.insert(a.clone());
-                }
-            }
+    };
+    // Single-pass index of lines mentioning each %-run so write-only, escape, and lifetime checks stay O(N).
+    fn all_mention_lines(
+        body: &[String],
+        mention_lines: &HashMap<&str, Vec<usize>>,
+        name: &str,
+        mut pred: impl FnMut(&str) -> bool,
+    ) -> bool {
+        if is_mention_run(name) {
+            mention_lines
+                .get(name)
+                .is_none_or(|idxs| idxs.iter().all(|&idx| pred(&body[idx])))
+        } else {
+            body.iter()
+                .filter(|line| mentions(line.trim(), name))
+                .all(|line| pred(line))
         }
-        if let Some(stored) = t.strip_prefix("store ") {
-            // the alloca or a field pointer stored as a value escapes, unless it lands in a write-only object
-            if let Some((value, addr)) = stored.split_once(", ptr ") {
-                let addr = addr.split(',').next().unwrap_or("").trim();
-                if field_of.get(addr).is_some_and(|(b, _)| write_only.contains(b)) {
-                    continue;
-                }
-                for a in &allocas {
-                    if mentions(value, a) {
-                        escaped.insert(a.clone());
-                    }
-                }
-                for (g, (a, _)) in &field_of {
-                    if mentions(value, g) {
-                        escaped.insert(a.clone());
-                    }
-                }
+    }
+    let mut mention_lines: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (idx, line) in f.body.iter().enumerate() {
+        let t = super::lex::strip_comment(line).trim();
+        for_each_mention_run(t, |tok| {
+            let lines = mention_lines.entry(tok).or_default();
+            if lines.last() != Some(&idx) {
+                lines.push(idx);
+            }
+        });
+    }
+    let mut fields_by_alloca: HashMap<&str, Vec<&str>> = HashMap::default();
+    for (g, (b, _)) in &field_of {
+        fields_by_alloca.entry(b.as_str()).or_default().push(g.as_str());
+    }
+    for (alias, target) in &bitcast_alias {
+        if let Some(root) = owner_of_local(target, &allocas, &field_of, &bitcast_alias) {
+            fields_by_alloca.entry(root).or_default().push(alias);
+        }
+    }
+    // Once every reader of an ANGLE environment has been forwarded, storing
+    // another local's address into it no longer makes that address escape.
+    let write_only = allocas.iter().filter(|root| {
+        std::iter::once(root.as_str())
+            .chain(fields_by_alloca.get(root.as_str()).into_iter().flatten().copied())
+            .all(|addr| all_mention_lines(&f.body, &mention_lines, addr, |line| {
+                let t = super::lex::strip_comment(line).trim();
+                is_store_dest_only(t, addr) || is_local_lifetime_call(t)
+                    || def_lhs(t).is_some_and(|lhs| {
+                        lhs == addr || field_of.get(lhs).is_some_and(|(r, _)| r == *root)
+                            || bitcast_alias.contains_key(lhs)
+                    })
+            }))
+    }).cloned().collect::<HashSet<_>>();
+    // A bare object, a zero-offset cast and an explicit GEP can alias even
+    // in the entry block. Apply the same use and overlap proof to all three.
+    let mut unsafe_roots = HashSet::default();
+    for name in allocas.iter().chain(bitcast_alias.keys()) {
+        if !name.trim_start_matches('%').chars().all(is_name_char) {
+            if let Some(owner) = owner_of_local(name, &allocas, &field_of, &bitcast_alias) {
+                unsafe_roots.insert(owner.to_string());
             }
         }
     }
-    // Extending the entry-only rule needs an alias proof as well as dominance.
-    // Accept only direct, constant-index fields of the same aggregate type.
-    // An address used by anything else can hide a clobber of any field.
-    let mut nonentry_unsafe = escaped.clone();
     let mut root_types = HashMap::<String, String>::default();
     let mut field_paths = HashMap::<String, (String, Vec<i64>)>::default();
+    let mut field_tys = HashMap::<String, super::ir::LlType>::default();
     for (field, (root, indices)) in &field_of {
-        let path = indices.split(',').map(|index| {
-            let words = index.split_whitespace().collect::<Vec<_>>();
-            (words.len() == 2 && words[0].starts_with('i'))
-                .then(|| words[1].parse::<i64>().ok()).flatten()
-        }).collect::<Option<Vec<_>>>();
+        let path = indices.split(',').map(constant_gep_index).collect::<Option<Vec<_>>>();
         if let Some(path) = path.filter(|path| path.first() == Some(&0)) {
             field_paths.insert(field.clone(), (root.clone(), path));
         } else {
-            nonentry_unsafe.insert(root.clone());
+            unsafe_roots.insert(root.clone());
         }
         if !root.trim_start_matches('%').chars().all(is_name_char)
             || !field.trim_start_matches('%').chars().all(is_name_char)
         {
-            nonentry_unsafe.insert(root.clone());
+            unsafe_roots.insert(root.clone());
         }
     }
-    let paths = field_paths.values().collect::<Vec<_>>();
-    for (root, path) in &paths {
-        if paths.iter().any(|(other_root, other)| {
-            other_root == root && other != path
-                && (other.starts_with(path) || path.starts_with(other))
-        }) {
-            nonentry_unsafe.insert(root.clone());
-        }
-    }
-    let mut lifetime_casts = HashSet::default();
+    // Taking a subobject address is harmless. Only paths actually used for
+    // memory accesses can overlap, including accesses through no-op casts.
+    let mut accessed = HashSet::default();
     for line in &f.body {
-        let Some((name, rest)) = line.trim().split_once(" = ") else { continue };
-        if rest.starts_with("bitcast ") && (allocas.iter().any(|root| mentions(rest, root))
-            || field_of.keys().any(|field| mentions(rest, field)))
-            && f.body.iter().filter(|use_line| mentions(use_line, name))
-                .all(|use_line| def_lhs(use_line) == Some(name)
-                    || is_local_lifetime_call(use_line))
-        {
-            lifetime_casts.insert(name.to_string());
+        let t = super::lex::strip_comment(line).trim();
+        let addr_opt = if let Some(stored) = t.strip_prefix("store ") {
+            stored.rsplit_once(", ptr ").map(|(_, a)| a.split(',').next().unwrap_or("").trim())
+        } else if let Some((_, rest)) = t.split_once(" = ") {
+            rest.strip_prefix("load ").and_then(|r| r.rsplit_once(", ptr ")).map(|(_, a)| a.split(',').next().unwrap_or("").trim())
+        } else {
+            None
+        };
+        if let Some(addr) = addr_opt {
+            let base = resolve_alias_map(addr, &bitcast_alias);
+            accessed.insert(base);
         }
+    }
+    let mut paths_by_root: HashMap<&str, HashSet<&[i64]>> = HashMap::default();
+    for (field, (root, path)) in &field_paths {
+        if accessed.contains(field.as_str()) {
+            paths_by_root.entry(root).or_default().insert(path);
+        }
+    }
+    for root in allocas.iter().filter(|r| accessed.contains(r.as_str())) {
+        if let Some((_, _, zero_path, ty_text)) = alloca_zero_key.get(root) {
+            paths_by_root.entry(root).or_default().insert(zero_path);
+            if root_types.insert(root.clone(), ty_text.clone()).is_some_and(|prev| prev != *ty_text) {
+                unsafe_roots.insert(root.clone());
+            }
+        } else {
+            unsafe_roots.insert(root.clone());
+        }
+    }
+    for (root, root_paths) in &paths_by_root {
+        if root_paths.iter().any(|path| {
+            (0..path.len()).any(|len| {
+                let prefix: &[i64] = &path[..len];
+                root_paths.contains(&prefix)
+            })
+        }) {
+            unsafe_roots.insert((*root).to_string());
+        }
+    }
+    for line in &f.body {
+        let t = super::lex::strip_comment(line).trim();
+        let Some((name, _)) = t.split_once(" = ") else { continue };
         let Some((root, _)) = field_of.get(name) else { continue };
-        let Some(gep) = rest.strip_prefix("getelementptr inbounds ")
-            .or_else(|| rest.strip_prefix("getelementptr ")) else { continue };
-        let Some((source_type, _)) = gep.split_once(", ptr ") else { continue };
-        if !field_paths.get(name).is_some_and(|(_, path)| {
-            pointer_field_type(source_type, path, named_types)
+        let Some(source_type) = field_source_type.get(name) else {
+            unsafe_roots.insert(root.clone());
+            continue;
+        };
+        if let Some(ty) = field_paths.get(name).and_then(|(_, path)| {
+            field_type_at(source_type, path, named_types)
         }) {
-            nonentry_unsafe.insert(root.clone());
+            field_tys.insert(name.to_string(), ty);
+        } else {
+            unsafe_roots.insert(root.clone());
         }
-        if root_types.insert(root.clone(), source_type.to_string())
-            .is_some_and(|previous| previous != source_type)
+        if root_types.insert(root.clone(), source_type.clone())
+            .is_some_and(|previous| previous != *source_type)
         {
-            nonentry_unsafe.insert(root.clone());
+            unsafe_roots.insert(root.clone());
         }
     }
+
+    let accessed_type_matches_field = |addr_base: &str, accessed_ty: &super::ir::LlType| -> bool {
+        if let Some(fty) = field_tys.get(addr_base) {
+            same_layout_ty(fty, accessed_ty, named_types, 0)
+                || (matches!(resolve_named_type(fty, named_types), Some(super::ir::LlType::Ptr(_)))
+                    && matches!(accessed_ty, super::ir::LlType::Ptr(_)))
+        } else {
+            alloca_zero_key.contains_key(addr_base)
+                && matches!(accessed_ty, super::ir::LlType::Ptr(_))
+        }
+    };
     for line in &f.body {
-        let text = line.trim();
-        let lhs = def_lhs(line);
-        let locals = text.split('%').skip(1).map(|tail| {
-            format!("%{}", tail.chars().take_while(|c| is_name_char(*c)).collect::<String>())
-        }).collect::<HashSet<_>>();
-        let used_roots = locals.iter().filter_map(|name| {
-            if allocas.contains(name) { Some(name.as_str()) }
-            else { field_of.get(name).map(|(root, _)| root.as_str()) }
-        }).collect::<HashSet<_>>();
+        let text = super::lex::strip_comment(line).trim();
+        let lhs = def_lhs(text);
+        let mut locals = HashSet::default();
+        for_each_local_name(text, |name| { locals.insert(name); });
+        let used_roots = locals
+            .iter()
+            .filter_map(|name| owner_of_local(name, &allocas, &field_of, &bitcast_alias))
+            .collect::<HashSet<_>>();
         for root in used_roots {
-            let root_used = locals.contains(root);
-            let fields = locals.iter().filter(|field| field_of.get(*field).is_some_and(|(owner, _)| owner == root))
-                .map(String::as_str).collect::<Vec<_>>();
-            if !root_used && fields.is_empty() { continue; }
+            let root_tokens: Vec<&str> = locals
+                .iter()
+                .filter(|name| owner_of_local(name, &allocas, &field_of, &bitcast_alias) == Some(root))
+                .copied()
+                .collect();
+            if root_tokens.is_empty() { continue; }
             let own_alloca = lhs == Some(root) && text.contains(" = alloca ");
             let field_definition = lhs.is_some_and(|name| field_of.get(name).is_some_and(|(owner, _)| owner == root));
-            let lifetime = is_local_lifetime_call(text)
-                || lhs.is_some_and(|name| lifetime_casts.contains(name));
-            let field_access = !root_used && !text.contains("volatile") && !text.contains("atomic")
-                && fields.iter().all(|field| {
-                    // A field address may only be a load/store destination;
-                    // passing or storing the address itself escapes the object.
-                    let Some((_, address)) = text.rsplit_once(", ptr ") else { return false };
-                    let address = address.split(',').next().unwrap_or("").trim();
-                    address == *field && (text.starts_with("store ptr ")
-                        || text.contains(" = load ptr,") || text.contains(" = load ptr addrspace("))
-                        && !mentions(text.split_once(", ptr ").map(|(prefix, _)| prefix).unwrap_or(text), field)
-                });
-            if !(own_alloca || field_definition || lifetime || field_access) {
-                nonentry_unsafe.insert(root.to_string());
+            let alias_definition = lhs.is_some_and(|name| {
+                bitcast_alias
+                    .get(name)
+                    .is_some_and(|target| owner_of_local(target, &allocas, &field_of, &bitcast_alias) == Some(root))
+            });
+            let lifetime = is_local_lifetime_call(text);
+            let field_access = !text.contains("volatile") && !text.contains("atomic") && {
+                if let Some(stored) = text.strip_prefix("store ") {
+                    stored.rsplit_once(", ptr ").is_some_and(|(val_part, addr_part)| {
+                        let address = addr_part.split(',').next().unwrap_or("").trim();
+                        let addr_base = resolve_alias_map(address, &bitcast_alias);
+                        if owner_of_local(address, &allocas, &field_of, &bitcast_alias) == Some(root) {
+                            root_tokens.iter().all(|tok| !mentions(val_part, tok))
+                                && super::parse::parse_type_prefix(stored.trim()).ok().is_some_and(|ty| {
+                                    accessed_type_matches_field(addr_base, &ty)
+                                })
+                        } else {
+                            resolve_field_key(address).is_some_and(|(b, _)| write_only.contains(&b))
+                        }
+                    })
+                } else if let Some((_, rest)) = text.split_once(" = ") {
+                    rest.strip_prefix("load ").and_then(|load| load.rsplit_once(", ptr ")).is_some_and(|(ty_part, addr_part)| {
+                        let address = addr_part.split(',').next().unwrap_or("").trim();
+                        let addr_base = resolve_alias_map(address, &bitcast_alias);
+                        owner_of_local(address, &allocas, &field_of, &bitcast_alias) == Some(root)
+                            && super::parse::parse_type(ty_part.trim()).ok().is_some_and(|ty| {
+                                accessed_type_matches_field(addr_base, &ty)
+                            })
+                    })
+                } else {
+                    false
+                }
+            };
+            if !(own_alloca || field_definition || alias_definition || lifetime || field_access) {
+                unsafe_roots.insert(root.to_string());
             }
         }
     }
-    let flow = local_field_flow(f);
-    // stores of pointers into fields: key -> (value, line)
-    let mut stores: HashMap<(String, String), Vec<(String, usize)>> = HashMap::default();
-    let mut any_store: HashMap<(String, String), usize> = HashMap::default();
+    let flow = std::cell::OnceCell::new();
+    let resolve_field_path = |addr: &str| -> Option<(String, Vec<i64>)> {
+        let base = resolve_alias_map(addr, &bitcast_alias);
+        if let Some(p) = field_paths.get(base) {
+            return Some(p.clone());
+        }
+        alloca_zero_key
+            .get(base)
+            .map(|(root, _, path, _)| (root.clone(), path.clone()))
+    };
+    struct FieldStore {
+        null_init: bool,
+        line: usize,
+        value: Option<String>,
+        ty: Option<super::ir::LlType>,
+    }
+    let mut all_stores: HashMap<(String, String), Vec<FieldStore>> = HashMap::default();
     let mut canonical_stores = HashMap::<(String, Vec<i64>), usize>::default();
     for (i, line) in f.body.iter().enumerate() {
-        let t = line.trim();
+        let t = super::lex::strip_comment(line).trim();
         let Some(stored) = t.strip_prefix("store ") else { continue };
         let Some((value, addr)) = stored.rsplit_once(", ptr ") else { continue };
         let addr = addr.split(',').next().unwrap_or("").trim();
-        let Some(key) = field_of.get(addr).cloned() else { continue };
-        *any_store.entry(key.clone()).or_default() += 1;
-        if let Some(path) = field_paths.get(addr) {
-            *canonical_stores.entry(path.clone()).or_default() += 1;
+        let Some(key) = resolve_field_key(addr) else { continue };
+        if let Some(path) = resolve_field_path(addr) {
+            *canonical_stores.entry(path).or_default() += 1;
         }
+        let stored_ty = super::parse::parse_type_prefix(stored).ok();
         // `ptr addrspace(N) %v` first: "ptr " also prefixes it, and read that way the value was "addrspace(2) %v", so a
         // buffer pointer kept in an object field was never forwarded (Blender Eevee's light_cull_buf, re-read in the light loop)
         let value = value.trim();
         let addrspace = value.split_once(") ").and_then(|(ty, v)| ty.starts_with("ptr addrspace(").then_some(v));
-        if let Some(v) = addrspace.or_else(|| value.strip_prefix("ptr ")) {
-            if v.starts_with('%') || v.starts_with('@') {
-                stores.entry(key).or_default().push((v.trim().to_string(), i));
-            }
-        }
+        let ptr_val = addrspace
+            .or_else(|| value.strip_prefix("ptr "))
+            .map(str::trim)
+            .filter(|v| v.starts_with('%') || v.starts_with('@'))
+            .map(str::to_string);
+        all_stores.entry(key).or_default().push(FieldStore {
+            null_init: value.ends_with(" null"),
+            line: i,
+            value: ptr_val,
+            ty: stored_ty,
+        });
     }
     let mut value_map: HashMap<String, String> = HashMap::default();
     let mut drop: HashSet<usize> = HashSet::default();
     for (i, line) in f.body.iter().enumerate() {
-        let t = line.trim();
+        let t = super::lex::strip_comment(line).trim();
         let Some((name, rest)) = t.split_once(" = ") else { continue };
         let Some(rest) = rest.strip_prefix("load ") else { continue };
         if !rest.starts_with("ptr") {
@@ -2975,50 +3615,78 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
         }
         let Some(pos) = rest.find(", ptr ") else { continue };
         let addr = rest[pos + 6..].split(',').next().unwrap_or("").trim();
-        let Some(key) = field_of.get(addr) else { continue };
-        if escaped.contains(&key.0) || any_store.get(key) != Some(&1) {
+        let Some(key) = resolve_field_key(addr) else { continue };
+        if unsafe_roots.contains(&key.0) {
             continue;
         }
-        let Some([(value, at)]) = stores.get(key).map(|v| v.as_slice()) else { continue };
-        if *at >= i {
+        let Some(ss) = all_stores.get(&key) else { continue };
+        let load_ty = super::parse::parse_type(rest[..pos].trim()).ok();
+        // Allow a null initializer followed by the real handle. Conflicting
+        // stores through aliases still require a memory load.
+        if ss.len() > 1 && !(ss.len() == 2 && ss[0].null_init && ss[0].ty == load_ty) {
             continue;
         }
-        if *at >= first_label && (nonentry_unsafe.contains(&key.0)
-            || field_paths.get(addr).and_then(|path| canonical_stores.get(path)) != Some(&1)
-            // A memory slot can reinterpret pointer address spaces. Replacing
-            // its load by the stored SSA value requires the same pointer type.
-            || !super::parse::parse_type_prefix(
-                f.body[*at].trim().strip_prefix("store ").unwrap_or("")
-            ).ok().is_some_and(|stored| {
-                matches!(stored, super::ir::LlType::Ptr(_))
-                    && super::parse::parse_type(&rest[..pos]).ok() == Some(stored)
-            })
-            || !flow.as_ref().is_some_and(|(positions, dominance)| {
-                let from = positions[*at]; let to = positions[i];
-                dominance[from].is_some() && dominance[to].is_some()
-                    && (from == to || crate::dominators::dominates_interval(dominance, from, to))
-            }))
-        { continue; }
-        value_map.insert(name.to_string(), value.clone());
-        drop.insert(i);
+        let forwarded = if ss.len() == 1 && ss[0].line < first_label {
+            (ss[0].line < i
+                && matches!(load_ty, Some(super::ir::LlType::Ptr(_)))
+                && ss[0].ty == load_ty
+                && resolve_field_path(addr)
+                    .is_some_and(|path| canonical_stores.get(&path) == Some(&1)))
+                .then(|| ss[0].value.clone())
+                .flatten()
+        } else if resolve_field_path(addr).and_then(|path| canonical_stores.get(&path)) != Some(&ss.len())
+            || !matches!(load_ty, Some(super::ir::LlType::Ptr(_)))
+        {
+            None
+        } else if let Some((positions, dominance)) = flow.get_or_init(|| local_field_flow(f)).as_ref() {
+            let store_blk = positions[ss[0].line];
+            let load_blk = positions[i];
+            let one_block = ss.iter().all(|s| positions[s.line] == store_blk);
+            if one_block && dominance[store_blk].is_some() && dominance[load_blk].is_some() {
+                let chosen = if load_blk == store_blk {
+                    ss.iter().filter(|s| s.line < i).max_by_key(|s| s.line)
+                } else if crate::dominators::dominates_interval(dominance, store_blk, load_blk) {
+                    ss.iter().max_by_key(|s| s.line)
+                } else {
+                    None
+                };
+                chosen.and_then(|st| {
+                    (st.ty == load_ty).then(|| st.value.clone()).flatten()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(value) = forwarded {
+            value_map.insert(name.to_string(), value);
+            drop.insert(i);
+        }
     }
     if value_map.is_empty() {
         return false;
     }
     // a forwarded value may itself have been forwarded
-    let resolved: HashMap<String, String> = value_map
-        .keys()
-        .map(|k| {
-            let mut v = value_map[k].clone();
-            for _ in 0..8 {
-                match value_map.get(&v) {
-                    Some(n) => v = n.clone(),
-                    None => break,
-                }
+    let mut resolved: HashMap<String, String> = HashMap::default();
+    for (name, value) in &value_map {
+        let mut v = value;
+        let mut chain = vec![name];
+        let end = loop {
+            if let Some(end) = resolved.get(v) {
+                break end.clone();
             }
-            (k.clone(), v)
-        })
-        .collect();
+            let Some(next) = value_map.get(v) else { break v.clone() };
+            if chain.len() >= value_map.len() {
+                return false;
+            }
+            chain.push(v);
+            v = next;
+        };
+        for k in chain {
+            resolved.insert(k.clone(), end.clone());
+        }
+    }
     let empty = HashMap::default();
     let body = std::mem::take(&mut f.body);
     f.body = body
@@ -3030,24 +3698,27 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
     true
 }
 
-fn pointer_field_type(source: &str, path: &[i64], named: &HashMap<String, super::ir::LlType>) -> bool {
+fn field_type_at(
+    source: &str,
+    path: &[i64],
+    named: &HashMap<String, super::ir::LlType>,
+) -> Option<super::ir::LlType> {
     use super::ir::LlType;
-    let Ok(mut ty) = super::parse::parse_type(source) else { return false };
+    let mut ty = super::parse::parse_type(source).ok()?;
     for index in path.iter().skip(1) {
         let mut seen = HashSet::default();
         while let LlType::Named(name) = &ty {
-            if !seen.insert(name.clone()) { return false; }
-            let Some(resolved) = named.get(name) else { return false };
-            ty = resolved.clone();
+            if !seen.insert(name.clone()) { return None; }
+            ty = named.get(name)?.clone();
         }
-        let Ok(index) = usize::try_from(*index) else { return false };
+        let index = usize::try_from(*index).ok()?;
         ty = match ty {
-            LlType::Struct(fields) => match fields.get(index) { Some(field) => field.clone(), None => return false },
+            LlType::Struct(fields) => fields.get(index)?.clone(),
             LlType::Array(element, count) if index < count as usize => *element,
-            _ => return false,
+            _ => return None,
         };
     }
-    matches!(ty, LlType::Ptr(_))
+    Some(ty)
 }
 
 fn local_field_flow(f: &FuncBlock) -> Option<(Vec<usize>, Vec<Option<(usize, usize)>>)> {
@@ -3076,6 +3747,85 @@ fn is_local_lifetime_call(line: &str) -> bool {
     parse_call(super::lex::strip_comment(line)).is_some_and(|call| matches!(call.callee.as_str(),
         "@llvm.lifetime.start.p0" | "@llvm.lifetime.end.p0"
         | "@llvm.lifetime.start.p0i8" | "@llvm.lifetime.end.p0i8"))
+}
+
+fn is_mention_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'_'
+}
+
+fn is_mention_run(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first() == Some(&b'%') && bytes[1..].iter().all(|&b| is_mention_char(b))
+}
+
+fn for_each_mention_run<'a>(text: &'a str, mut visit: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'%') {
+        let at = i + rel;
+        let mut end = at + 1;
+        while end < bytes.len() && is_mention_char(bytes[end]) {
+            end += 1;
+        }
+        visit(&text[at..end]);
+        i = end;
+    }
+}
+
+fn for_each_local_name<'a>(text: &'a str, mut visit: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'%') {
+        let at = i + rel;
+        let mut end = at + 1;
+        while end < bytes.len() && bytes[end] < 0x80 && is_name_char(bytes[end] as char) {
+            end += 1;
+        }
+        visit(&text[at..end]);
+        i = end;
+    }
+}
+
+fn pointer_access_target(t: &str) -> Option<&str> {
+    if let Some((_, rest)) = t.split_once(" = ") {
+        let load = rest.strip_prefix("load ")?;
+        if !load.starts_with("ptr") {
+            return None;
+        }
+        let (ty, address) = load.rsplit_once(", ptr ")?;
+        let addr = address.split(',').next().unwrap_or("").trim();
+        return (!addr.is_empty() && !mentions(ty, addr)).then_some(addr);
+    }
+    let stored = t.strip_prefix("store ")?;
+    let (value, address) = stored.rsplit_once(", ptr ")?;
+    if !value.starts_with("ptr") {
+        return None;
+    }
+    let addr = address.split(',').next().unwrap_or("").trim();
+    (!addr.is_empty() && !mentions(value, addr)).then_some(addr)
+}
+
+/// Single-pass equivalent of `pointer_access_only` for every %-run name in `body`:
+/// maps a name to `true` iff it has at least one non-def mention and every such
+/// mention is exclusively the address operand of a pointer load or pointer store.
+fn build_pointer_access_index(body: &[String]) -> HashMap<&str, bool> {
+    let mut state: HashMap<&str, bool> = HashMap::default();
+    for line in body {
+        let t = super::lex::strip_comment(line).trim();
+        let lhs = def_lhs(t);
+        let good_addr = pointer_access_target(t);
+        for_each_mention_run(t, |tok| {
+            if lhs == Some(tok) {
+                return;
+            }
+            if good_addr == Some(tok) {
+                state.entry(tok).or_insert(true);
+            } else {
+                state.insert(tok, false);
+            }
+        });
+    }
+    state
 }
 
 /// `text` names the value `name` (not just a longer name starting with it)
@@ -3320,5 +4070,584 @@ mod builder_forward_tests {
     fn a_module_without_aggregates_is_borrowed() {
         let src = "define void @k() {\n  ret void\n}\n";
         assert!(matches!(forward_builder_pointer_fields(src), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn switch_in_unlabelled_entry_block_relabels_default_phi_predecessor() {
+        let mut func = super::FuncBlock {
+            header: "define i32 @f(i32 %0, i32 %1) {".to_string(),
+            body: vec![
+                "  switch i32 %0, label %def [".to_string(),
+                "    i32 0, label %c0".to_string(),
+                "    i32 1, label %c1".to_string(),
+                "  ]".to_string(),
+                "c0:".to_string(),
+                "  br label %def".to_string(),
+                "c1:".to_string(),
+                "  br label %def".to_string(),
+                "def:".to_string(),
+                "  %r = phi i32 [ 10, %c0 ], [ 20, %c1 ], [ %1, %2 ]".to_string(),
+                "  ret i32 %r".to_string(),
+            ],
+        };
+        assert!(super::fold_switches_to_branches_in(&mut func));
+        let phi = func
+            .body
+            .iter()
+            .find(|line| line.contains("%r = phi"))
+            .expect("default phi present");
+        assert!(!phi.contains("%2 ]"), "implicit entry predecessor must be relabeled: {phi}");
+        assert!(phi.contains(".swf0.n1 ]"), "default phi should reference last test block: {phi}");
+    }
+
+    #[test]
+    fn unlabelled_entry_call_inlining_relabels_phi_predecessor() {
+        let ll = r#"
+define internal i32 @helper(i32 %x) {
+  %y = add i32 %x, 1
+  ret i32 %y
+}
+
+define i32 @caller(i32 %0, i1 %1) {
+  %v = call i32 @helper(i32 %0)
+  br i1 %1, label %join, label %alt
+alt:
+  br label %join
+join:
+  %r = phi i32 [ %v, %2 ], [ 99, %alt ]
+  ret i32 %r
+}
+"#;
+        let inlined = super::inline_all_internal_calls_ungated(ll)
+            .expect("internal call in unlabelled entry block inlines");
+        assert!(
+            !inlined.contains("[ %v, %2 ]"),
+            "implicit entry block predecessor %2 must be relabeled to continuation block:\n{inlined}"
+        );
+        assert!(
+            inlined.contains(".cont ]"),
+            "continuation block label must appear in downstream phi:\n{inlined}"
+        );
+    }
+
+    #[test]
+    fn split_sampler_phi_samples_supports_up_to_sixteen_samplers() {
+        let mut body = vec![
+            "  switch i32 %0, label %d [".to_string(),
+        ];
+        for k in 0..9 {
+            body.push(format!("    i32 {k}, label %b{k}"));
+        }
+        body.push("  ]".to_string());
+        for k in 0..9 {
+            body.push(format!("b{k}:"));
+            body.push("  br label %merge".to_string());
+        }
+        body.push("d:".to_string());
+        body.push("  br label %merge".to_string());
+        body.push("merge:".to_string());
+        let incoming: Vec<String> = (0..9)
+            .map(|k| format!("[ @s{k}, %b{k} ]"))
+            .chain(std::iter::once("[ @s9, %d ]".to_string()))
+            .collect();
+        body.push(format!("  %smp = phi ptr addrspace(2) {}", incoming.join(", ")));
+        body.push("  %sample = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %1, ptr addrspace(2) %smp, <2 x float> %2, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)".to_string());
+        body.push("  ret <4 x float> zeroinitializer".to_string());
+        let mut func = super::FuncBlock {
+            header: "define <4 x float> @frag(i32 %0, ptr addrspace(1) %1, <2 x float> %2) {".to_string(),
+            body,
+        };
+        assert!(
+            super::split_sampler_phi_samples_in(&mut func),
+            "10 distinct samplers (within WebGL2's 16-sampler limit) must split"
+        );
+        let rendered = func.body.join("\n");
+        assert!(rendered.contains(".pick = phi i32"), "{rendered}");
+        assert_eq!(rendered.matches("@air.sample_texture_2d.v4f32").count(), 10, "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod object_field_forward_tests {
+    use super::inline_and_forward_object_fields;
+
+    #[test]
+    fn angle_texture_env_offset_zero_bare_alloca_and_two_level_indirection_forward() {
+        let src = r#"%"metal::texture2d" = type { ptr addrspace(1) }
+%"metal::sampler" = type { ptr addrspace(2) }
+%ANGLETextureEnv = type { ptr, ptr }
+define internal <4 x float> @sample_helper(ptr %env, <2 x float> %uv) {
+  %tp = load ptr, ptr %env, align 8
+  %tex = load ptr addrspace(1), ptr %tp, align 8
+  %sp_gep = getelementptr inbounds %ANGLETextureEnv, ptr %env, i64 0, i32 1
+  %sp = load ptr, ptr %sp_gep, align 8
+  %samp = load ptr addrspace(2), ptr %sp, align 8
+  %c = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x float> %uv)
+  ret <4 x float> %c
+}
+define <4 x float> @main0(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp, <2 x float> %uv) {
+entry:
+  %tex_local = alloca %"metal::texture2d", align 8
+  %samp_local = alloca %"metal::sampler", align 8
+  %env = alloca %ANGLETextureEnv, align 8
+  store ptr addrspace(1) %u_tex, ptr %tex_local, align 8
+  store ptr addrspace(2) %u_samp, ptr %samp_local, align 8
+  store ptr %tex_local, ptr %env, align 8
+  %env_s = getelementptr inbounds %ANGLETextureEnv, ptr %env, i64 0, i32 1
+  store ptr %samp_local, ptr %env_s, align 8
+  %r = call <4 x float> @sample_helper(ptr %env, <2 x float> %uv)
+  ret <4 x float> %r
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("forwarded");
+        assert!(
+            out.contains("@air.sample_texture_2d.v4f32(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp"),
+            "both texture (offset-0 bare alloca) and sampler must forward:
+{out}"
+        );
+    }
+
+    #[test]
+    fn helper_returning_addrspace_texture_pointer_is_inlined_and_forwarded() {
+        let src = r#"%Env = type { ptr addrspace(1), ptr addrspace(2) }
+define internal ptr addrspace(1) @get_tex(ptr %env) {
+  %t = load ptr addrspace(1), ptr %env, align 8
+  ret ptr addrspace(1) %t
+}
+define <4 x float> @main0(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp, <2 x float> %uv) {
+  %env = alloca %Env, align 8
+  %f0 = getelementptr inbounds %Env, ptr %env, i64 0, i32 0
+  store ptr addrspace(1) %u_tex, ptr %f0, align 8
+  %t = call ptr addrspace(1) @get_tex(ptr %env)
+  %c = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %u_samp, <2 x float> %uv)
+  ret <4 x float> %c
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("inlined and forwarded");
+        assert!(!out.contains("call ptr addrspace(1) @get_tex"), "helper must be inlined:
+{out}");
+        assert!(
+            out.contains("@air.sample_texture_2d.v4f32(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp"),
+            "texture must forward after inlining addrspace-returning helper:
+{out}"
+        );
+    }
+
+    #[test]
+    fn byte_offset_gep_and_bitcast_of_alloca_canonicalize_and_forward() {
+        let src = r#"%"metal::texture2d" = type { ptr addrspace(1) }
+%"metal::sampler" = type { ptr addrspace(2) }
+%Env = type { %"metal::texture2d", %"metal::sampler" }
+define <4 x float> @main0(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp, <2 x float> %uv) {
+  %env = alloca %Env, align 8
+  %c = bitcast ptr %env to ptr
+  store ptr addrspace(1) %u_tex, ptr %c, align 8
+  %s_byte = getelementptr inbounds i8, ptr %env, i64 8
+  store ptr addrspace(2) %u_samp, ptr %s_byte, align 8
+  %t_gep = getelementptr inbounds %Env, ptr %env, i64 0, i32 0, i32 0, !dbg !10
+  %t = load ptr addrspace(1), ptr %t_gep, align 8
+  %s_gep = getelementptr inbounds %Env, ptr %env, i64 0, i32 1, i32 0
+  %s = load ptr addrspace(2), ptr %s_gep, align 8
+  %r = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv)
+  ret <4 x float> %r
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("forwarded");
+        assert!(
+            out.contains("@air.sample_texture_2d.v4f32(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp"),
+            "bitcast-of-alloca, byte-offset GEP, and !dbg metadata must forward:
+{out}"
+        );
+    }
+
+    #[test]
+    fn non_entry_mixed_struct_and_null_init_then_store_forward_across_blocks() {
+        let src = r#"%MixedEnv = type { ptr addrspace(1), i32, ptr addrspace(2) }
+define <4 x float> @main0(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp, i1 %flag, <2 x float> %uv) {
+entry:
+  %env = alloca %MixedEnv, align 8
+  %f1 = getelementptr inbounds %MixedEnv, ptr %env, i64 0, i32 1
+  store i32 7, ptr %f1, align 4
+  br i1 %flag, label %init, label %exit
+
+init:
+  %f0 = getelementptr inbounds %MixedEnv, ptr %env, i64 0, i32 0
+  store ptr addrspace(1) null, ptr %f0, align 8
+  store ptr addrspace(1) %u_tex, ptr %f0, align 8
+  %f2 = getelementptr inbounds %MixedEnv, ptr %env, i64 0, i32 2
+  store ptr addrspace(2) %u_samp, ptr %f2, align 8
+  br label %use
+
+use:
+  %g0 = getelementptr inbounds %MixedEnv, ptr %env, i64 0, i32 0
+  %t = load ptr addrspace(1), ptr %g0, align 8
+  %g2 = getelementptr inbounds %MixedEnv, ptr %env, i64 0, i32 2
+  %s = load ptr addrspace(2), ptr %g2, align 8
+  %r = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv)
+  ret <4 x float> %r
+
+exit:
+  ret <4 x float> zeroinitializer
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("forwarded");
+        assert!(
+            out.contains("@air.sample_texture_2d.v4f32(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp"),
+            "non-entry mixed struct with null-init + real store must forward to dominated block:
+{out}"
+        );
+    }
+
+    #[test]
+    fn local_struct_memcpy_expands_and_forwards_texture_field() {
+        let src = r#"%"metal::texture2d" = type { ptr addrspace(1) }
+%"metal::sampler" = type { ptr addrspace(2) }
+%Env = type { %"metal::texture2d", %"metal::sampler" }
+define <4 x float> @main0(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp, <2 x float> %uv) {
+  %src = alloca %Env, align 8
+  %dst = alloca %Env, align 8
+  store ptr addrspace(1) %u_tex, ptr %src, align 8
+  %s_src = getelementptr inbounds %Env, ptr %src, i64 0, i32 1, i32 0
+  store ptr addrspace(2) %u_samp, ptr %s_src, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 16, i1 false)
+  %t_dst = getelementptr inbounds %Env, ptr %dst, i64 0, i32 0, i32 0
+  %t = load ptr addrspace(1), ptr %t_dst, align 8
+  %s_dst = getelementptr inbounds %Env, ptr %dst, i64 0, i32 1, i32 0
+  %s = load ptr addrspace(2), ptr %s_dst, align 8
+  %r = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv)
+  ret <4 x float> %r
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("expanded and forwarded");
+        assert!(!out.contains("@llvm.memcpy"), "local struct memcpy must be expanded:
+{out}");
+        assert!(
+            out.contains("@air.sample_texture_2d.v4f32(ptr addrspace(1) %u_tex, ptr addrspace(2) %u_samp"),
+            "texture and sampler must forward through local memcpy:
+{out}"
+        );
+    }
+
+    #[test]
+    fn negative_control_conflicting_branch_stores_are_not_forwarded() {
+        let src = r#"%Env = type { ptr addrspace(1), ptr addrspace(2) }
+define <4 x float> @main0(ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(2) %s, i1 %cond, <2 x float> %uv) {
+entry:
+  %env = alloca %Env, align 8
+  %f0 = getelementptr inbounds %Env, ptr %env, i64 0, i32 0
+  br i1 %cond, label %a, label %b
+
+a:
+  store ptr addrspace(1) %t0, ptr %f0, align 8
+  br label %merge
+
+b:
+  store ptr addrspace(1) %t1, ptr %f0, align 8
+  br label %merge
+
+merge:
+  %t = load ptr addrspace(1), ptr %f0, align 8
+  %r = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv)
+  ret <4 x float> %r
+}
+"#;
+        let out = inline_and_forward_object_fields(src).unwrap_or_else(|| src.to_string());
+        assert!(
+            out.contains("%t = load ptr addrspace(1), ptr %f0"),
+            "conflicting texture stores across branches must NOT be forwarded:\n{out}"
+        );
+    }
+
+    #[test]
+    fn negative_control_entry_aggregate_clobber_and_addrspace_mismatch_are_not_forwarded() {
+        let agg_clobber = r#"%Env = type { ptr addrspace(1), ptr addrspace(2) }
+define <4 x float> @main0(ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(2) %s, <2 x float> %uv) {
+entry:
+  %env = alloca %Env, align 8
+  store ptr addrspace(1) %t0, ptr %env, align 8
+  store %Env { ptr addrspace(1) undef, ptr addrspace(2) undef }, ptr %env, align 8
+  %t = load ptr addrspace(1), ptr %env, align 8
+  %r = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv)
+  ret <4 x float> %r
+}
+"#;
+        let out = inline_and_forward_object_fields(agg_clobber).unwrap_or_else(|| agg_clobber.to_string());
+        assert!(
+            out.contains("%t = load ptr addrspace(1), ptr %env"),
+            "entry aggregate store must prevent forwarding:\n{out}"
+        );
+
+        let as_mismatch = r#"%Env = type { ptr addrspace(1), ptr addrspace(2) }
+define ptr addrspace(2) @main0(ptr addrspace(1) %t0) {
+entry:
+  %env = alloca %Env, align 8
+  store ptr addrspace(1) %t0, ptr %env, align 8
+  %wrong = load ptr addrspace(2), ptr %env, align 8
+  ret ptr addrspace(2) %wrong
+}
+"#;
+        let out2 = inline_and_forward_object_fields(as_mismatch).unwrap_or_else(|| as_mismatch.to_string());
+        assert!(
+            out2.contains("%wrong = load ptr addrspace(2), ptr %env"),
+            "mismatched pointer address-space load must NOT be forwarded:\n{out2}"
+        );
+    }
+
+    #[test]
+    fn e2e_angle_offset_zero_texture_env_repro_translates_to_valid_spirv() {
+        let src = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "spirv-unknown-vulkan1.2"
+
+%"metal::texture2d" = type { ptr addrspace(1) }
+%"metal::sampler" = type { ptr addrspace(2) }
+%ANGLETextureEnv = type { ptr, ptr }
+%ANGLETextureEnvs = type { %ANGLETextureEnv }
+
+define internal fastcc <4 x float> @sample_helper(ptr %env, ptr addrspace(2) %samp, <2 x float> %uv) {
+  %tp_gep = getelementptr inbounds %ANGLETextureEnv, ptr %env, i64 0, i32 0
+  %tp = load ptr, ptr %tp_gep, align 8
+  %tex_gep = getelementptr inbounds %"metal::texture2d", ptr %tp, i64 0, i32 0
+  %tex = load ptr addrspace(1), ptr %tex_gep, align 8
+  %res = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %samp, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %col = extractvalue { <4 x float>, i8 } %res, 0
+  ret <4 x float> %col
+}
+
+define <4 x float> @main0(<2 x float> %0, ptr byval([2 x ptr addrspace(1)]) %1, ptr addrspace(2) %2) {
+entry:
+  %src = alloca %ANGLETextureEnvs, align 8
+  %envs = alloca %ANGLETextureEnvs, align 8
+  %tex1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %1, i64 0, i64 1
+  store ptr %tex1, ptr %src, align 8
+  %src_s = getelementptr inbounds i8, ptr %src, i64 8
+  store ptr addrspace(2) %2, ptr %src_s, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %envs, ptr align 8 %src, i64 16, i1 false)
+  %env0 = getelementptr inbounds %ANGLETextureEnvs, ptr %envs, i64 0, i32 0
+  %r = call fastcc <4 x float> @sample_helper(ptr %env0, ptr addrspace(2) %2, <2 x float> %0)
+  ret <4 x float> %r
+}
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.version = !{!5}
+!air.language_version = !{!6}
+
+!0 = !{ptr @main0, !1, !2}
+!1 = !{!7}
+!2 = !{!3, !4, !8}
+!3 = !{i32 0, !"air.fragment_input", !"user(uv)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 2, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 2>", !"air.arg_name", !"tex"}
+!5 = !{i32 2, i32 7, i32 0}
+!6 = !{!"Metal", i32 3, i32 2, i32 0}
+!7 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!8 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"samp"}
+"#;
+        let pre_err = crate::translate_native_no_retry(src, crate::passes::Stage::Fragment)
+            .expect_err("initial translation must fail with texture pointer placeholder");
+        assert!(
+            pre_err.contains("the texture operand is a pointer placeholder for a field of a local object"),
+            "unexpected initial error: {pre_err}"
+        );
+        let retry = inline_and_forward_object_fields(src).expect("retry must inline and forward");
+        let spv = crate::translate_native_no_retry(&retry, crate::passes::Stage::Fragment)
+            .unwrap_or_else(|e| panic!("retry translation failed: {e}\n{retry}"));
+        let scratch = std::env::temp_dir().join(format!("m2v_nm794_e2e_{}", std::process::id()));
+        let val = crate::tools::spirv_val_bytes(&spv, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        val.expect("translated SPIR-V must pass spirv-val");
+        let asm = crate::disassemble(&spv).expect("disassemble");
+        assert!(
+            asm.contains("OpImageSampleImplicitLod"),
+            "real texture sample must survive (not folded to zero):\n{asm}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_699_tests {
+    use super::*;
+
+    fn old_pointer_access_only(body: &[String], name: &str) -> bool {
+        let mut uses = body
+            .iter()
+            .map(|line| super::super::lex::strip_comment(line).trim())
+            .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
+            .peekable();
+        uses.peek().is_some() && uses.all(|t| {
+            if let Some((_, rest)) = t.split_once(" = ") {
+                if let Some(load) = rest.strip_prefix("load ") {
+                    return load.starts_with("ptr") && load.rsplit_once(", ptr ").is_some_and(|(ty, address)| {
+                        !mentions(ty, name) && address.split(',').next().unwrap_or("").trim() == name
+                    });
+                }
+                return false;
+            }
+            t.strip_prefix("store ").and_then(|stored| stored.rsplit_once(", ptr ")).is_some_and(|(value, address)| {
+                value.starts_with("ptr") && !mentions(value, name) && address.split(',').next().unwrap_or("").trim() == name
+            })
+        })
+    }
+
+    #[test]
+    fn pointer_access_index_matches_linear_mentions_scan_across_edge_cases() {
+        let lines: Vec<String> = [
+            "  %v = getelementptr inbounds %S, ptr %root, i64 0, i32 0",
+            "  %v1 = getelementptr inbounds %S, ptr %root, i64 0, i32 1",
+            "  %v.1 = getelementptr inbounds %S, ptr %root, i64 0, i32 2",
+            "  %v_1 = getelementptr inbounds %S, ptr %root, i64 0, i32 3",
+            "  %v-1 = getelementptr inbounds %S, ptr %root, i64 0, i32 4",
+            "  %v$1 = getelementptr inbounds %S, ptr %root, i64 0, i32 5",
+            r#"  %"quoted" = getelementptr inbounds %S, ptr %root, i64 0, i32 6"#,
+            "  %a = load ptr, ptr %v, align 8 ; comment mentioning %v1 and %v",
+            "  store ptr %p, ptr %v, align 8",
+            "  store ptr %v1, ptr %v1, align 8",
+            "  %b = load ptr addrspace(2), ptr %v.1, align 8",
+            "  %c = load i32, ptr %v_1, align 4",
+            "  %d = load ptr, ptr %v-1, align 8",
+            "  %e = load ptr, ptr %v$1, align 8",
+            r#"  %f = load ptr, ptr %"quoted", align 8"#,
+            "  %self = load ptr, ptr %self, align 8",
+            "  %uni = load ptr, ptr %u\u{e9}, align 8",
+            r#"  %str = call ptr @"a;b"(ptr %s1) ; %v"#,
+            "  foo%bar",
+            "  %% %x",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let names = [
+            "%v",
+            "%v1",
+            "%v.1",
+            "%v_1",
+            "%v-1",
+            "%v$1",
+            r#"%"quoted""#,
+            "%self",
+            "%u",
+            "%s1",
+            "%bar",
+            "%",
+            "%x",
+            "%root",
+            "%p",
+            "%unused",
+        ];
+        let mut bodies: Vec<Vec<String>> = lines.iter().map(|l| vec![l.clone()]).collect();
+        bodies.push(lines);
+        for body in &bodies {
+            let index = build_pointer_access_index(body);
+            for name in names {
+                let expected = old_pointer_access_only(body, name);
+                let actual = if is_mention_run(name) {
+                    index.get(name).copied().unwrap_or(false)
+                } else {
+                    let mut uses = body
+                        .iter()
+                        .map(|line| super::super::lex::strip_comment(line).trim())
+                        .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
+                        .peekable();
+                    uses.peek().is_some() && uses.all(|t| pointer_access_target(t) == Some(name))
+                };
+                assert_eq!(actual, expected, "mismatch for {name} in {body:?}");
+            }
+        }
+        assert!(is_mention_run("%v") && is_mention_run("%v.1_2"));
+        assert!(!is_mention_run("%v-1") && !is_mention_run("%v$1") && !is_mention_run(r#"%"quoted""#));
+    }
+
+    #[test]
+    fn canonicalize_and_forward_handle_prefix_comments_and_write_only_edge_cases() {
+        let src = r#"%Wrap = type { ptr addrspace(2) }
+%Env = type { %Wrap, %Wrap, i32 }
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @sink(ptr)
+define ptr addrspace(2) @main(ptr addrspace(2) %s0, ptr addrspace(2) %s1) {
+entry:
+  %env = alloca %Env, align 8
+  %esc = alloca %Env, align 8
+  %wo = alloca %Env, align 8
+  %wo.cast = bitcast ptr %wo to ptr
+  call void @llvm.lifetime.start.p0(i64 24, ptr %wo.cast)
+  %wo.f = getelementptr inbounds %Env, ptr %wo, i64 0, i32 0, i32 0
+  %p = getelementptr inbounds %Env, ptr %env, i64 0, i32 0 ; comment %p1
+  %p1 = getelementptr inbounds %Env, ptr %esc, i64 0, i32 1
+  store ptr %env, ptr %wo.f, align 8
+  store ptr addrspace(2) %s0, ptr %p, align 8
+  store ptr addrspace(2) %s1, ptr %p1, align 8
+  call void @sink(ptr %p1)
+  %v0 = load ptr addrspace(2), ptr %p, align 8
+  %v1 = load ptr addrspace(2), ptr %p1, align 8
+  ret ptr addrspace(2) %v0
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("canonicalize + forward must run");
+        // %p is pointer-access-only (even though %p1 is passed to @sink), so its GEP extends to the ptr leaf
+        assert!(
+            out.contains("%p = getelementptr inbounds %Env, ptr %env, i64 0, i32 0, i32 0"),
+            "expected %p to canonicalize down to ptr leaf:\n{out}"
+        );
+        // %env is only stored into write-only %wo.f, so %v0 forwards to %s0
+        assert!(
+            !out.contains("%v0 = load ptr addrspace(2)") && out.contains("ret ptr addrspace(2) %s0"),
+            "expected %v0 to forward through non-escaped %env:\n{out}"
+        );
+        // %p1 is passed to @sink, so it is NOT pointer-access-only and %v1 must keep its load
+        assert!(
+            out.contains("%p1 = getelementptr inbounds %Env, ptr %esc, i64 0, i32 1\n"),
+            "expected %p1 to stay at %Wrap:\n{out}"
+        );
+        assert!(
+            out.contains("%v1 = load ptr addrspace(2), ptr %p1, align 8"),
+            "expected escaped %v1 load to remain:\n{out}"
+        );
+    }
+
+    #[test]
+    fn large_mps_style_kernel_canonicalizes_and_forwards_in_linear_time() {
+        // Synthetic 4,000+ line MPS-style kernel with hundreds of allocas, wrapper-struct GEPs,
+        // scalar GEPs, bitcasts, and loads/stores to guard against O(N^2) regression (#699).
+        const GROUPS: usize = 500;
+        let mut src = String::with_capacity(GROUPS * 512);
+        src.push_str("%Wrap = type { ptr addrspace(2) }\n");
+        src.push_str("%Tile = type { %Wrap, [4 x float] }\n");
+        src.push_str("define float @mps_matmul_tile(ptr addrspace(2) %s0) {\n");
+        src.push_str("entry:\n");
+        for i in 0..GROUPS {
+            src.push_str(&format!("  %a{i} = alloca %Tile, align 8\n"));
+            src.push_str(&format!("  %w{i} = getelementptr inbounds %Tile, ptr %a{i}, i64 0, i32 0\n"));
+            src.push_str(&format!("  store ptr addrspace(2) %s0, ptr %w{i}, align 8\n"));
+            src.push_str(&format!("  %l{i} = load ptr addrspace(2), ptr %w{i}, align 8\n"));
+            src.push_str(&format!("  %f{i} = getelementptr inbounds %Tile, ptr %a{i}, i64 0, i32 1, i64 0\n"));
+            src.push_str(&format!("  %c{i} = bitcast ptr %f{i} to ptr\n"));
+            src.push_str(&format!("  store float 1.0, ptr %c{i}, align 4\n"));
+            src.push_str(&format!("  %x{i} = load float, ptr %c{i}, align 4\n"));
+        }
+        src.push_str("  ret float %x0\n}\n");
+        assert!(src.lines().count() > 4000);
+
+        let started = std::time::Instant::now();
+        let out = inline_and_forward_object_fields(&src).expect("synthetic kernel must transform");
+        let elapsed = started.elapsed();
+
+        assert!(
+            out.contains("%w0 = getelementptr inbounds %Tile, ptr %a0, i64 0, i32 0, i32 0"),
+            "wrapper GEP must canonicalize:\n{}",
+            &out[..out.len().min(600)]
+        );
+        assert!(
+            !out.contains("%l0 = load ptr addrspace(2)"),
+            "forwarded pointer load must be eliminated"
+        );
+        assert!(
+            out.contains("%c0 = getelementptr inbounds %Tile, ptr %a0, i64 0, i32 1, i64 0"),
+            "bitcast of GEP must canonicalize"
+        );
+        assert!(
+            elapsed.as_secs() < 5,
+            "inline_and_forward_object_fields took {elapsed:?} on >4,000-line kernel (expected linear time)"
+        );
     }
 }

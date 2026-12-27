@@ -109,6 +109,25 @@ fn a_field_read_through_another_spelling_of_its_address_is_forwarded() {
 }
 
 #[test]
+fn a_store_to_the_object_can_overwrite_its_first_pointer() {
+    let source = "\
+%Env = type { ptr, ptr }
+define ptr @main(ptr %first, ptr %second) {
+entry:
+  %env = alloca %Env, align 8
+  %base = bitcast ptr %env to ptr
+  store ptr %first, ptr %base, align 8
+  store ptr %second, ptr %env, align 8
+  %field = getelementptr inbounds %Env, ptr %env, i64 0, i32 0
+  %read = load ptr, ptr %field, align 8
+  ret ptr %read
+}
+";
+    let output = inline_and_forward_object_fields(source).unwrap_or_else(|| source.to_string());
+    assert!(output.contains("%read = load ptr, ptr %field"), "{output}");
+}
+
+#[test]
 fn a_read_whose_type_is_not_the_field_layout_is_not_forwarded() {
     // member 1 of `{ i32, i32, ptr }` is at byte 4, member 1 of `{ ptr, ptr }` at byte 8: the same index path, another
     // field, so it must not meet the store

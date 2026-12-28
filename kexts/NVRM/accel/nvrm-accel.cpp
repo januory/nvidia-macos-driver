@@ -1773,7 +1773,8 @@ static int    gIopAsync = 1;
 static int gSurfGpuOn = 1;
 static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
 static int gSurfWaitMaxUs;
-static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
+static const unsigned kSurfGpuWaitMs = 100;   // display deadline, also the most time to wait under the family lock
+static const unsigned kSurfReadbackWaitMs = 500;   // CPU readback may wait longer, with the family lock released
 struct NVSurfPending { unsigned int id; unsigned int seq; };
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
@@ -1804,19 +1805,21 @@ static void nvSurfMark(unsigned int id, bool pending)
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
 }
-static bool nvSurfWaitReady(unsigned int id)
+static bool nvSurfWaitFor(unsigned int id, unsigned budgetMs)
 {
     IOLock *l = gSurfPendLock;
     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
     uint64_t start = mach_absolute_time(), deadline = 0;
-    clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(budgetMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        // A deadline belongs to this waiter. Clearing the writer's mark here also
+        // lets a concurrent IOSurfaceLock page off an unfinished composite.
+        if (mach_absolute_time() >= deadline) { ready = false; break; }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
@@ -1828,6 +1831,7 @@ static bool nvSurfWaitReady(unsigned int id)
     }
     return ready;
 }
+static bool nvSurfWaitReady(unsigned int id) { return nvSurfWaitFor(id, kSurfGpuWaitMs); }
 // True when a GPU write to this surface is still marked pending (no wait).
 static bool nvSurfIsPending(unsigned int id)
 {
@@ -1839,15 +1843,14 @@ static bool nvSurfIsPending(unsigned int id)
     IOLockUnlock(l);
     return p;
 }
-// Unlocked page-off wait. A CPU lock of a surface WindowServer's GPU is still writing waits for that write inside
-// NVResource::pageoff, which the family calls with the accelerator lock held; the wait (up to 100 ms) held that lock and
-// every RM call that needs it (VRAM imports, allocations, dirty marks) queued behind it. With this on, the page-off lets go
-// of the lock while it waits, only when the current thread owns it at one level, and takes it back before it goes on.
-// Off by default until it has run on a card: debug.nvaccel_pageoff_unlocked_wait=1 turns it on.
+// The family calls NVResource::pageoff with the accelerator lock held. VRAM imports,
+// allocations and dirty marks need that lock, so a readback which missed the short
+// deadline releases it for the rest of the wait. Only the single-level owner may do so.
+// debug.nvaccel_pageoff_unlocked_wait=1 releases it from the start.
 static int gPoUnlocked = 0;
 static SInt64 gCntPoUnlocked, gCntPoNotOwner;
 static int gPoUnlockedMaxUs;
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = a page-off waits for the GPU without the accelerator lock");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gPoUnlocked, 0, "1 = release the accelerator lock even for the initial page-off wait");
 NVACCEL_CNT(nvaccel_pageoff_unlocked_waits,   gCntPoUnlocked, "page-offs that waited for the GPU without the accelerator lock");
 NVACCEL_CNT(nvaccel_pageoff_locked_not_owner, gCntPoNotOwner, "page-offs with a pending surface that waited locked because the thread was not the lock's owner at one level");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_pageoff_unlocked_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gPoUnlockedMaxUs, 0, "longest unlocked page-off wait, us");
@@ -2296,12 +2299,25 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     struct NVHold { OSObject *o = nullptr; ~NVHold() { if (o) o->release(); } } holdRes, holdAccel;
     {   const unsigned sid = _ZNK9IOSurface12getSurfaceIDEv(surf);
         NVAccel *a = NVAccel::resolve(fAccel);
-        if (gPoUnlocked && a && nvSurfIsPending(sid) && a->mayRelease()) {
+        // A full desktop capture can still be drawing after the display deadline.
+        // Do not copy its partially rendered tiles or mark the system pages valid.
+        // Only the single-level lock owner can extend the wait safely.
+        const bool early = gPoUnlocked && nvSurfIsPending(sid);
+        const bool canUnlock = a && a->mayRelease();
+        if (early && !canUnlock) OSAddAtomic64(1, &gCntPoNotOwner);
+        const bool unlockNow = early && canUnlock;
+        if (unlockNow || !nvSurfWaitReady(sid)) {
+            if (!canUnlock) {
+                gNVSVPageoffFail++;
+                if (out) *out = false;
+                return;
+            }
+            const uint64_t cookie = vm->fAllocationCookie;
             const uint64_t t0 = mach_absolute_time();
             retain(); holdRes.o = this;
             a->retain(); holdAccel.o = a;
             nvFamUnlock(a);
-            nvSurfWaitReady(sid);
+            const bool ready = nvSurfWaitFor(sid, unlockNow ? kSurfReadbackWaitMs : kSurfReadbackWaitMs - kSurfGpuWaitMs);
             nvFamLock(a, false);
             uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
             if ((int)(ns / 1000) > gPoUnlockedMaxUs) gPoUnlockedMaxUs = (int)(ns / 1000);
@@ -2310,10 +2326,13 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             cache = *(void *volatile *)(r + kNvResCache);
             vm = nvres_vidmem(this);
             surf = (r[kNvResType] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
-            if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) { NV_FAM_PAGEOFF(ev, a1, out, a3); return; }
-        } else {
-            if (gPoUnlocked && a && nvSurfIsPending(sid)) OSAddAtomic64(1, &gCntPoNotOwner);
-            nvSurfWaitReady(sid);
+            if (!ready || !surf || _ZNK9IOSurface12getSurfaceIDEv(surf) != sid || !vm ||
+                vm->fAllocationCookie != cookie || nvSurfIsPending(sid)) {
+                gNVSVPageoffFail++;
+                if (out) *out = false;
+                return;
+            }
+            if (!vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) { NV_FAM_PAGEOFF(ev, a1, out, a3); return; }
         }
     }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
@@ -2710,7 +2729,8 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head)
     if (!s || !a) return true;
     const unsigned id = _ZNK9IOSurface12getSurfaceIDEv((void *)s);
     bool ready = !nvSVPend(id, 2);
-    if (!ready) {
+    // Keep the existing frame hold limit without extending a late flip's wait for CPU readback.
+    if (!ready && !nvSurfIsPending(id)) {
         bool locked = false;
         for (unsigned i = 0; i < 8 && !(locked = nvFamLock(a, true)); i++) IOSleep(1);
         if (locked) {
@@ -2720,7 +2740,8 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head)
             volatile unsigned short *valid = res ? *(unsigned short *volatile *)((volatile unsigned char *)res + kNvResValid) : nullptr;
             if (!res || !valid || (valid[0] & 1u)) ready = true;
             else if (!nvAccelIopCopyNeedsPageoff(false, nvAccelResPluginWrote(res))) { ready = true; OSAddAtomic64(1, &gCntIopCopyUnwritten); }
-            else { bool out = false; res->pageoff(nullptr, true, &out, 0); ready = out || (valid[0] & 1u); }
+            // pageoff may drop the family lock. On failure retry next frame with a fresh validity pointer.
+            else res->pageoff(nullptr, true, &ready, 0);
             if (ready) nvSVPend(id, 0);
             if (cache) ((OSObject *)cache)->release();
             nvFamUnlock(a);

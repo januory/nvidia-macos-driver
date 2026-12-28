@@ -19,6 +19,8 @@ void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropp
 #import <objc/runtime.h>
 #import <objc/message.h>
 static int nvmtl_trace_on(void);
+static int nvmtl_fx_records_on(void);
+static int nvmtl_dt_on(void);
 // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
 // be split into: not yet committed (app), committed but not started (driver submit), done but not reported (completion).
 #if !NVMTL_RELEASE
@@ -39,6 +41,18 @@ static inline uint64_t nvmtl_cbt_now(void) { return clock_gettime_nsec_np(CLOCK_
 static inline void nvmtl_cbt_kernel(NVMTLCommandBuffer *cb, const char *name) {
     if (!cb || !nvmtl_cbt_on()) return;
     if (!cb->_cbtND++ && name) snprintf(cb->_cbtK, sizeof cb->_cbtK, "%s", name);
+}
+// The cached hashes still take two Objective-C association lookups. Only
+// device-loss records consume them. Either timer can use the name alone.
+static inline void nvmtl_dispatch_context(NVMTLCommandBuffer *cb, NVMTLComputePipelineState *ps)
+{
+    const int records = nvmtl_fx_records_on();
+    if (!records && !nvmtl_dt_on() && !nvmtl_cbt_on()) return;
+    NVMTLFunction *fn = ps ? ps->_function : nil;
+    const char *name = fn ? fn->_fname.UTF8String : NULL;
+    nvmtl_cbt_kernel(cb, name);
+    nvmtl_vk_dispatch_label(name);
+    if (records) nvmtl_vk_dispatch_key(nvmtl_function_spv_fnv(fn), nvmtl_function_air_key(fn));
 }
 static void nvtrace_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Guard the call site: converting NSString arguments on every draw is expensive
@@ -6698,10 +6712,21 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 
 #include "nvconv_lib.h"
-@interface NVMTLComputeCommandEncoder () { @public uint8_t _nvcKP[528]; uint32_t _nvcKPLen; uint8_t _nvcCP[272]; uint32_t _nvcCPLen; BOOL _nvcIn; } @end
-static id<MTLComputePipelineState> g_nvc_ps[17];   /* 8..10 tensor-core 3/4/5_s, 11..13 32x32 3/4/5_t, 14..15 split-K 4/5_k, 16 reduce (optional) */
+@class NVMTLConvBlock;
+@interface NVMTLComputeCommandEncoder () {
+@public
+    uint8_t _nvcKP[528]; uint32_t _nvcKPLen;
+    uint8_t _nvcCP[272]; uint32_t _nvcCPLen;
+    BOOL _nvcIn;
+    NVMTLBuffer *_nvcStage;
+    NVMTLConvBlock *_nvcBlock;
+}
+- (void)nvmtlE78Barrier:(BOOL)indirect;
+@end
+static id<MTLComputePipelineState> g_nvc_ps[20];   /* 8..10 tensor-core 3/4/5_s, 11..13 32x32 3/4/5_t, 14..15 split-K 4/5_k, 16 reduce, 17..19 pointwise */
+static id<MTLLibrary> g_nvc_lib;
 static NSMutableDictionary *g_nvc_part;            /* split-K partial-sum buffer per layer key */
-#define NVC_NC 4                                   /* candidates: 0 fp32 tiles, 1 tensor cores, 2 32x32 tiles, 3 split-K */
+#define NVC_NC 5                                   /* 0 fp32 tiles, 1 tensor cores, 2 32x32 tiles, 3 split-K, 4 specialized 32x32 MMA */
 static int nvmtl_nvconv_mma_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_NVCONV_MMA"); on = !(e && e[0] == '0'); } return on; }
 #define NVC_CMP 6
 #define NVC_COPY 7
@@ -6739,15 +6764,19 @@ static void nvmtl_nvc_skip_log(const char *why, MTLSize grid) {
 }
 #define NVC_SKIP(why) do { nvmtl_nvc_skip_log(why, grid); return 0; } while (0)
 static BOOL nvmtl_nvconv_ready(id<MTLDevice> dev) {
-    static int on = -1;
+    // Publish the entire pipeline table only after all optional kernels are ready.
+    static _Atomic int ready = -1;
+    int on = atomic_load_explicit(&ready, memory_order_acquire);
     if (on >= 0) return on;
     pthread_mutex_lock(&g_nvc_lk);
+    on = atomic_load_explicit(&ready, memory_order_relaxed);
     if (on < 0) {
         const char *e = getenv("NVMTL_NVCONV"); on = !(e && e[0] == '0');
         if (on) {
             NSError *err = nil;
             dispatch_data_t dd = dispatch_data_create(nvconv_metallib, nvconv_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             id<MTLLibrary> lib = [dev newLibraryWithData:dd error:&err];
+            g_nvc_lib = lib;
             NSString *names[8] = { @"nvconv3_b", @"nvconv3_s", @"nvconv4_b", @"nvconv4_s", @"nvconv5_b", @"nvconv5_s", @"nvconv_cmp", @"nvconv_copy" };
             for (int i = 0; i < 8 && on; i++) {
                 id<MTLFunction> f = [lib newFunctionWithName:names[i]];
@@ -6755,10 +6784,10 @@ static BOOL nvmtl_nvconv_ready(id<MTLDevice> dev) {
                 if (!g_nvc_ps[i]) { on = 0; nvlog("nvconv: %s did not build (%s) - MPS's conv stays everywhere", names[i].UTF8String, err.description.UTF8String); }
             }
             // the tensor-core forms are extra candidates: one that does not build turns only itself off
-            NSString *mnames[9] = { @"nvconvm3_s", @"nvconvm4_s", @"nvconvm5_s", @"nvconv3_t", @"nvconv4_t", @"nvconv5_t",
-                                    @"nvconv4_k", @"nvconv5_k", @"nvconv_reduce" };
-            for (int i = 0; i < 9 && on; i++) {
-                if (i < 3 && !nvmtl_nvconv_mma_on()) continue;
+            NSString *mnames[12] = { @"nvconvm3_s", @"nvconvm4_s", @"nvconvm5_s", @"nvconv3_t", @"nvconv4_t", @"nvconv5_t",
+                                    @"nvconv4_k", @"nvconv5_k", @"nvconv_reduce", @"nvconvm3_p", @"nvconvm4_p", @"nvconvm5_p" };
+            for (int i = 0; i < 12 && on; i++) {
+                if ((i < 3 || i >= 9) && !nvmtl_nvconv_mma_on()) continue;
                 id<MTLFunction> f = [lib newFunctionWithName:mnames[i]];
                 g_nvc_ps[8 + i] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
                 if (!g_nvc_ps[8 + i]) nvlog("nvconv: %s did not build (%s) - that candidate is off", mnames[i].UTF8String, err.description.UTF8String);
@@ -6767,26 +6796,27 @@ static BOOL nvmtl_nvconv_ready(id<MTLDevice> dev) {
             g_nvc_state = [NSMutableDictionary new];
         }
         nvlog("nvconv: verified MPS-conv fast path %s (NVMTL_NVCONV=%s)", on ? "ON" : "OFF", e ? e : "unset");
+        atomic_store_explicit(&ready, on, memory_order_release);
     }
     pthread_mutex_unlock(&g_nvc_lk);
     return on;
 }
-static void nvmtl_nvconv_run(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t variant) {
+static void nvmtl_nvconv_run(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t variant, NSUInteger threads) {
     NVMTLComputePipelineState *saved = e->_ps; NSMutableDictionary *savedTG = e->_tgLen;
     e->_ps = (NVMTLComputePipelineState *)ps; e->_tgLen = nil; e->_nvcIn = YES;
     [e setBytes:&variant length:4 atIndex:30];
-    [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     e->_nvcIn = NO; e->_ps = saved; e->_tgLen = savedTG;
 }
 // One candidate: a tiled kernel, or split-K = the slice kernel writing raw sums to part (buffer 7) and nvconv_reduce adding
 // the slices and applying the epilogue into the layer's output (form 5: buffer 4, already bound; form 4: buffer 5).
 static void nvmtl_nvconv_run_c(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t variant,
-                               BOOL splitk, id<MTLBuffer> part, uint32_t nsplit, uint32_t nar, uint64_t nout) {
-    if (!splitk) { nvmtl_nvconv_run(e, ps, grid, variant); return; }
+                               int candidate, id<MTLBuffer> part, uint32_t nsplit, uint32_t nar, uint64_t nout) {
+    if (candidate != 3) { nvmtl_nvconv_run(e, ps, grid, variant, candidate == 4 ? 128 : 256); return; }
     [e setBuffer:part offset:0 atIndex:7]; [e setBytes:&nsplit length:4 atIndex:28];
-    nvmtl_nvconv_run(e, ps, grid, variant);
+    nvmtl_nvconv_run(e, ps, grid, variant, 256);
     NVMTLComputePipelineState *saved = e->_ps; NSMutableDictionary *savedTG = e->_tgLen;
-    if (nar == 4) { NSArray *o = nvmtl_bufat(e, 3); if (o) [e setBuffer:o[0] offset:[o[1] unsignedLongValue] atIndex:5]; }
+    if (nar == 4 && e->_baN[3] && e->_baObj[3]) [e setBuffer:e->_baObj[3] offset:e->_baOff[3] atIndex:5];
     const uint32_t form = nar;
     e->_ps = (NVMTLComputePipelineState *)g_nvc_ps[16]; e->_tgLen = nil; e->_nvcIn = YES;
     [e setBytes:&form length:4 atIndex:27];
@@ -6850,6 +6880,199 @@ static BOOL nvmtl_nvconv_timed(void) {
     return on;
 }
 id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
+
+// Compile only when an eligible MPS program actually runs. Keep the ordinary
+// convolution path independent of these optional pipelines.
+static NVMTLComputePipelineState *g_dw_compare;
+static NVMTLComputePipelineState *nvmtl_dw_pipeline(id<MTLDevice> dev, uint8_t mode) {
+    static NSString *const names[] = {
+        [NVMTL_DW_DILATED] = @"nvconv_dw_dilated", [NVMTL_DW_STRIDE2] = @"nvconv_dw_stride2",
+        [NVMTL_DW_TILE1] = @"nvconv_dw_tile1", [NVMTL_DW_TILE2] = @"nvconv_dw_tile2"
+    };
+    enum { count = sizeof names / sizeof names[0] };
+    static NVMTLComputePipelineState *pipelines[count];
+    static dispatch_once_t compile[count];
+    static id<MTLLibrary> lib;
+    static dispatch_once_t once;
+    if (mode >= count || !names[mode]) return nil;
+    dispatch_once(&once, ^{
+        const char *enabled = getenv("NVMTL_NVCONV");
+        if ((enabled && enabled[0] == '0') || !nvmtl_nvconv_timed()) return;
+        dispatch_data_t data = dispatch_data_create(nvconv_metallib, nvconv_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        lib = [dev newLibraryWithData:data error:NULL];
+        id<MTLFunction> f = [lib newFunctionWithName:@"nvconv_dw_compare"];
+        if (f) g_dw_compare = (NVMTLComputePipelineState *)[dev newComputePipelineStateWithFunction:f error:NULL];
+    });
+    if (!g_dw_compare) return nil;
+    dispatch_once(&compile[mode], ^{
+        id<MTLFunction> f = [lib newFunctionWithName:names[mode]];
+        if (f) pipelines[mode] = (NVMTLComputePipelineState *)[dev newComputePipelineStateWithFunction:f error:NULL];
+    });
+    return pipelines[mode];
+}
+
+// The replacement uses the same four argument slots. Do not specialize
+// it with stale samplers or threadgroup memory from the caller.
+static void nvmtl_dw_run(NVMTLComputeCommandEncoder *e, NVMTLComputePipelineState *ps, MTLSize grid, MTLSize tg) {
+    NVMTLComputePipelineState *saved = e->_ps;
+    NSMutableDictionary *lengths = e->_tgLen, *samplers = e->_samplers;
+    e->_ps = ps; e->_tgLen = nil; e->_samplers = nil; e->_nvcIn = YES;
+    [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    e->_nvcIn = NO; e->_ps = saved; e->_tgLen = lengths; e->_samplers = samplers;
+}
+
+#import "NVMTLConvBlock.m"
+
+static BOOL nvmtl_dw_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize tg) {
+    // The optional hazard model tracks writes at setComputePipelineState time.
+    // Leave it and concurrent encoders on the original pipeline.
+    if (!e->_cb || e->_e78Concurrent || nvmtl_hz_mode() || e->_baN[23] != 4 || e->_baN[29] != 4 ||
+        e->_baLen[23] != 448 || e->_nvcKPLen != 448 ||
+        e->_baLen[29] != 144 || e->_nvcCPLen != 144) return NO;
+    const uint32_t *kp = (const uint32_t *)e->_nvcKP, *p = (const uint32_t *)e->_nvcCP;
+    const uint8_t mode = e->_ps->_dwMode;
+    const BOOL tiled = mode == NVMTL_DW_TILE1 || mode == NVMTL_DW_TILE2;
+    uint64_t lengths[4], offsets[4];
+    uint32_t mapped = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        NVMTLBuffer *buf = e->_baObj[i];
+        if (e->_baN[i] != 2 || !buf || !buf->_b.buf || buf->_b.bind_lost || buf->_b.imported) return NO;
+        lengths[i] = buf.length;
+        offsets[i] = e->_baOff[i];
+        if (buf->_b.map || buf->_b.sysmem) mapped |= 1u << i;
+    }
+    // MPS warms the input before the trial. That hides PCIe read cost on
+    // shared inputs. Large private buffers can have full sparse bindings.
+    if ((mapped & 1) || !nvmtl_dw_layout(mode, kp, p, lengths, offsets)) return NO;
+    if (tiled) {
+        const uint32_t cols = mode == NVMTL_DW_TILE1 ? 6 : 7;
+        if (tg.width != 8 || tg.height != 1 || tg.depth != 16 ||
+            grid.width != (p[4] + cols - 1) / cols || grid.height != (p[5] + p[35] - 1) / p[35] ||
+            grid.depth != p[3] / 16) return NO;
+    } else if (tg.width != 16 || tg.height != 16 || tg.depth != 1 ||
+               grid.width != p[3] / 16 || grid.height != (p[4] + 15) / 16 || grid.depth != p[5]) return NO;
+    const nvk_buffer *out = &e->_baObj[3]->_b;
+    const uint32_t n = p[4] * p[5] * p[7];
+    const uint32_t counts[] = {p[0] * p[1] * p[3], 9 * p[3], p[3]};
+    for (unsigned i = 0; i < 3; i++) {
+        const nvk_buffer *in = &e->_baObj[i]->_b;
+        if (in->buf == out->buf) return NO;
+        if (in->mem == out->mem && nvmtl_dw_overlap(in->moff + offsets[i], counts[i],
+                                                    out->moff + offsets[3], n)) return NO;
+    }
+
+    id<MTLDevice> dev = e->_cb.device;
+    NVMTLComputePipelineState *candidate = nvmtl_dw_pipeline(dev, mode);
+    if (!candidate) return NO;
+    const BOOL dilated = mode == NVMTL_DW_DILATED;
+    const uint32_t tx = tiled ? 16 : 32, ty = 128 / tx;
+    const uint32_t channels = p[3] / (tiled || dilated ? 2 : 4);
+    const uint32_t columns = tiled ? p[4] : p[4] / (dilated ? 4 : 2);
+    const MTLSize groups = MTLSizeMake((channels + tx - 1) / tx, (columns + ty - 1) / ty, p[5]);
+    const MTLSize threads = MTLSizeMake(tx, ty, 1);
+    const uint32_t shape[] = { p[0], p[1], p[3], p[20], p[35], mapped };
+    NSData *key = [NSData dataWithBytes:shape length:sizeof shape];
+    NSMutableDictionary *results = e->_ps->_dwResults;
+    NSNumber *decision;
+    @synchronized (results) {
+        decision = results[key];
+        if (!decision) {
+            if (e->_nvcBlock || results.count >= 64) return NO;
+            results[key] = @NO; // concurrent encoders keep MPS while validation is pending
+        }
+    }
+    if (decision) {
+        if (!decision.boolValue) return NO;
+        if (e->_nvcBlock) return nvmtl_block_dw(e, candidate, groups, p);
+        nvmtl_dw_run(e, candidate, groups, threads);
+        return YES;
+    }
+
+    // Leave the reference in the caller's buffer. Time a scratch dispatch
+    // with the same memory placement, then compare every FP32 bit on GPU.
+    MTLCounterSampleBufferDescriptor *td = NVMTL_SINCE(10.15, MTLCounterSampleBufferDescriptor *, [MTLCounterSampleBufferDescriptor new], nil);
+    if (@available(macOS 10.15, *)) {
+        td.counterSet = nvmtl_timestamp_counter_set(); td.sampleCount = 4; td.storageMode = MTLStorageModeShared;
+    }
+    id<MTLCounterSampleBuffer> times = td ? [dev newCounterSampleBufferWithDescriptor:td error:NULL] : nil;
+    if (!times) return NO;
+    id<MTLBuffer> scratch = [dev newBufferWithLength:n * sizeof(float)
+                                            options:(mapped & 8) ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
+    id<MTLBuffer> matches = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!scratch || !matches.contents) return NO;
+    const nvk_buffer *trial = &((NVMTLBuffer *)scratch)->_b;
+    if (!!(trial->map || trial->sysmem) != !!(mapped & 8)) return NO;
+    *(uint32_t *)matches.contents = 0;
+    NVMTLBuffer *src = e->_baObj[0], *weights = e->_baObj[1], *bias = e->_baObj[2], *dst = e->_baObj[3];
+    [e sampleCountersInBuffer:times atSampleIndex:0 withBarrier:YES];
+    e->_nvcIn = YES; [e dispatchThreadgroups:grid threadsPerThreadgroup:tg]; e->_nvcIn = NO;
+    [e sampleCountersInBuffer:times atSampleIndex:1 withBarrier:YES];
+    [e setBuffer:scratch offset:0 atIndex:3];
+    [e sampleCountersInBuffer:times atSampleIndex:2 withBarrier:YES];
+    nvmtl_dw_run(e, candidate, groups, threads);
+    [e sampleCountersInBuffer:times atSampleIndex:3 withBarrier:YES];
+    [e setBuffer:dst offset:offsets[3] atIndex:3];
+    [e setBuffer:dst offset:offsets[3] atIndex:0];
+    [e setBuffer:scratch offset:0 atIndex:1];
+    [e setBuffer:matches offset:0 atIndex:2];
+    nvmtl_dw_run(e, g_dw_compare, MTLSizeMake((n / 4 + 127) / 128, 1, 1), MTLSizeMake(128, 1, 1));
+    [e setBuffer:src offset:offsets[0] atIndex:0];
+    [e setBuffer:weights offset:offsets[1] atIndex:1];
+    [e setBuffer:bias offset:offsets[2] atIndex:2];
+
+    [e->_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return;
+        NSData *ts = [times resolveCounterRange:NSMakeRange(0, 4)];
+        if (ts.length != 4 * sizeof(uint64_t)) return;
+        const uint64_t *t = ts.bytes;
+        uint32_t same = *(const uint32_t *)matches.contents;
+        BOOL use = nvmtl_dw_accept(same, n, t);
+        if (use) @synchronized (results) { results[key] = @YES; }
+        nvlog("nvconv: depthwise %s %u/%u vectors, MPS %llu candidate %llu",
+              use ? "verified" : "kept MPS", same, n / 4, t[1] - t[0], t[3] - t[2]);
+    }];
+    return YES;
+}
+
+// Flatten a single image only if advancing a row is exactly width pixel strides.
+static BOOL nvmtl_nvconv_pointwise(const uint32_t *kp, const uint32_t *cp, uint32_t nar) {
+    if (cp[34] != 1 || cp[35] != 1 || cp[37] != 1 || cp[38] != cp[40] || cp[39] != cp[41] ||
+        cp[44] || cp[45] || cp[46] != 1 || cp[47] != 1) return NO;
+    for (uint32_t a = 0; a < nar; ++a) {
+        if (a == 1 || (nar >= 4 && a == 2)) continue; // weights and bias
+        const uint32_t *k = kp + 20 * a;
+        if (cp[41] > 1 && k[10] != (uint64_t)cp[40] * k[9]) return NO;
+    }
+    return YES;
+}
+// Only the dense, single-image 4x depth-to-space layout has the fixed
+// channel and scanline strides used by nvconvm4_up4. The general candidates
+// still run in the verification pass for this layer.
+static BOOL nvmtl_nvconv_up4(const uint32_t *kp, const uint32_t *cp, uint32_t nar, uint32_t shuf) {
+    return nar == 4 && shuf == 4 && cp[32] == 64 && cp[33] == 1024 &&
+           cp[34] == 3 && cp[35] == 3 && cp[36] == 1 && cp[37] == 1 &&
+           cp[38] == 48 && cp[39] == 48 && cp[40] == 48 && cp[41] == 48 &&
+           cp[44] == UINT32_MAX && cp[45] == UINT32_MAX &&
+           cp[46] == 1 && cp[47] == 1 && cp[48] == 1 && cp[49] == 1 &&
+           kp[9] == 64 && kp[10] == 48 * 64 && kp[29] == 1024 &&
+           kp[30] == 64 * 1024 && kp[31] == 3 * 64 * 1024 &&
+           kp[69] == 64 && kp[70] == 192 * 64;
+}
+// Scattered shader stores into host memory can dominate a whole convolution chain.
+// Stage only dense outputs: copying a span with holes would overwrite adjacent views.
+static NVMTLBuffer *nvmtl_nvconv_stage(NVMTLComputeCommandEncoder *e, uint32_t slot,
+                                       uint64_t nspan, uint64_t nout) {
+    NVMTLBuffer *dst = e->_baObj[slot];
+    if (nspan != nout || nout < 4096 || nout > (4u << 20) || e->_baN[slot] != 2 ||
+        (e->_baOff[slot] & 15) || !dst->_b.map || dst->_b.bar1 || dst->_b.sparse) return nil;
+    const NSUInteger bytes = nout * sizeof(float);
+    if (e->_nvcStage.length < bytes) {
+        NVMTLBuffer *tmp = (NVMTLBuffer *)[[e->_cb device] newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!tmp || tmp->_b.map) return nil;
+        e->_nvcStage = tmp;
+    }
+    return e->_nvcStage;
+}
 static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize tg) {
     if (e->_nvcIn || !e->_ps || !e->_ps->_function || ![e->_ps->_function->_fname isEqualToString:@"ndArrayConvolution2D"]) return 0;
     const uint32_t nar = e->_nvcKPLen == 368 ? 3 : e->_nvcKPLen == 448 ? 4 : e->_nvcKPLen == 528 ? 5 : 0;
@@ -6899,17 +7122,23 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     // the residual is only read, through its own strides (nvconv.metal), so any layout is fine; only its span must fit
     if (nar == 5 && (kp[64] != cout || kp[65] != dw || kp[66] != dh || kp[67] != batch))
         NVC_SKIP("residual descriptor");
-    NSArray *bi = nvmtl_bufat(e, 0), *bw = nvmtl_bufat(e, 1), *bo = nvmtl_bufat(e, nar - 1), *bb = nar >= 4 ? nvmtl_bufat(e, 2) : nil, *br = nar == 5 ? nvmtl_bufat(e, 3) : nil;
-    if (!bi || !bw || !bo || (nar >= 4 && !bb) || (nar == 5 && !br)) NVC_SKIP("buffer slot unbound");
-    #define NVC_ROOM(arr, need) ([(id<MTLBuffer>)arr[0] length] >= [arr[1] unsignedLongValue] + (uint64_t)(need) * 4)
+    // All 3..5 array operands are consecutive. Avoid boxing their offsets and
+    // allocating an NSArray per operand just to check the live binding spans.
+    for (uint32_t i = 0; i < nar; i++)
+        if (!e->_baN[i] || !e->_baObj[i]) NVC_SKIP("buffer slot unbound");
     const uint64_t nin = (uint64_t)(cin - 1) * kp[8] + (uint64_t)(sw - 1) * kp[9] + (uint64_t)(sh - 1) * kp[10] + (uint64_t)(batch - 1) * kp[11] + 1;
     const uint64_t nwt = (uint64_t)(cout - 1) * kp[28] + (uint64_t)(cin - 1) * kp[29] + (uint64_t)(kw - 1) * kp[30] + (uint64_t)(kh - 1) * kp[31] + 1;
     const uint64_t nout = (uint64_t)cout * dw * dh * batch;
     // nspan: floats from the output binding to one past the last output, gaps included (== nout when dense)
     const uint64_t nspan = (uint64_t)(batch - 1) * kp[ob + 11] + (uint64_t)(oh - 1) * kp[ob + 10] + (uint64_t)(ow - 1) * kp[ob + 9] + oc;
     const uint64_t nres = nar == 5 ? (uint64_t)(cout - 1) * kp[68] + (uint64_t)(dw - 1) * kp[69] + (uint64_t)(dh - 1) * kp[70] + (uint64_t)(batch - 1) * kp[71] + 1 : 0;
-    if (!NVC_ROOM(bi, nin) || !NVC_ROOM(bw, nwt) || !NVC_ROOM(bo, nspan) || (bb && !NVC_ROOM(bb, cout)) || (br && !NVC_ROOM(br, nres)) || nspan > 0xffffffffull) NVC_SKIP("buffer too short for f32");
-    #undef NVC_ROOM
+    uint64_t spans[5] = { nin, nwt, cout, nres };
+    spans[nar - 1] = nspan;
+    for (uint32_t i = 0; i < nar; i++) {
+        const NSUInteger len = e->_baObj[i].length, off = e->_baOff[i];
+        if (off > len || spans[i] > (len - off) / sizeof(float)) NVC_SKIP("buffer too short for f32");
+    }
+    if (nspan > UINT32_MAX) NVC_SKIP("buffer too short for f32");
     const uint64_t M = (uint64_t)batch * dh * dw;
     const BOOL small = ((M + 127) / 128) * ((cout + 63) / 64) < 60;
     id<MTLComputePipelineState> ours = g_nvc_ps[(nar - 3) * 2 + (small ? 1 : 0)];
@@ -6920,21 +7149,55 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     nsplit = (uint32_t)MIN((uint64_t)nsplit, ((KK + 15) / 16) / 2);   /* at least two 16-deep chunks per slice */
     const uint64_t partBytes = (uint64_t)nsplit * M * cout * 4;
     const BOOL canK = nar >= 4 && shuf == 1 && nsplit >= 2 && partBytes <= (256ull << 20) && g_nvc_ps[14 + (nar - 4)] && g_nvc_ps[16];
+    const BOOL point = shuf == 1 && nvmtl_nvconv_pointwise(kp, cp, nar);
     id<MTLComputePipelineState> cps[NVC_NC] = { ours, nvmtl_nvconv_mma_on() ? g_nvc_ps[8 + (nar - 3)] : nil, g_nvc_ps[11 + (nar - 3)],
-                                                canK ? g_nvc_ps[14 + (nar - 4)] : nil };
+                                                canK ? g_nvc_ps[14 + (nar - 4)] : nil, point ? g_nvc_ps[17 + (nar - 3)] : nil };
     const MTLSize cg[NVC_NC] = { og, MTLSizeMake((M + 63) / 64, (cout + 31) / 32, 1), MTLSizeMake((M + 31) / 32, (cout + 31) / 32, 1),
-                                 MTLSizeMake((M + 31) / 32, (cout + 31) / 32, nsplit) };
-    id<MTLComputePipelineState> oursM = cps[1];
-    NSMutableData *key = [NSMutableData dataWithBytes:&e->_ps length:sizeof(void *)];
-    for (uint32_t a = 0; a < nar; a++) [key appendBytes:kp + a * 20 + 4 length:8 * 4];
-    [key appendBytes:cp + 32 length:18 * 4];
-    pthread_mutex_lock(&g_nvc_lk); NSNumber *st = g_nvc_state[key]; if (!st) g_nvc_state[key] = @0; pthread_mutex_unlock(&g_nvc_lk);
+                                 MTLSizeMake((M + 31) / 32, (cout + 31) / 32, nsplit), MTLSizeMake((M + 31) / 32, (cout + 31) / 32, 1) };
+    const BOOL up4 = nvmtl_nvconv_up4(kp, cp, nar, shuf);
+    if (up4 && nvmtl_nvconv_mma_on()) {
+        static dispatch_once_t once;
+        static id<MTLComputePipelineState> up;
+        dispatch_once(&once, ^{
+            id<MTLFunction> f = [g_nvc_lib newFunctionWithName:@"nvconvm4_up4"];
+            if (f) up = [dev newComputePipelineStateWithFunction:f error:NULL];
+        });
+        cps[4] = up;
+    }
+    // Preserve the exact variable-length layer key, including the pipeline
+    // identity and every stride, with one immutable copy for the completion block.
+    uint8_t bytes[sizeof(void *) + (5 * 8 + 18) * sizeof(uint32_t)];
+    const void *pipeline = (__bridge const void *)e->_ps;
+    memcpy(bytes, &pipeline, sizeof pipeline);
+    uint8_t *end = bytes + sizeof(void *);
+    for (uint32_t a = 0; a < nar; a++, end += 8 * sizeof(uint32_t))
+        memcpy(end, kp + a * 20 + 4, 8 * sizeof(uint32_t));
+    memcpy(end, cp + 32, 18 * sizeof(uint32_t));
+    NSData *key = [NSData dataWithBytes:bytes length:(end - bytes) + 18 * sizeof(uint32_t)];
+    pthread_mutex_lock(&g_nvc_lk);
+    NSNumber *st = g_nvc_state[key];
+    if (!st && !e->_nvcBlock) g_nvc_state[key] = @0;
+    pthread_mutex_unlock(&g_nvc_lk);
+    if (e->_nvcBlock && st.intValue <= 0) return 0;
     if (st.intValue > 0) {
         const int c = st.intValue / 100, ep = st.intValue % 100 - 1;
+        if (point && c == 4 && cps[c] && nvmtl_block_point(e, (NVMTLComputePipelineState *)cps[c], cg[c], ep, nar, kp, cp)) return 1;
+        if (e->_nvcBlock) return 0;
         id<MTLBuffer> part = nil;
         if (c == 3) { pthread_mutex_lock(&g_nvc_lk); part = g_nvc_part[key]; pthread_mutex_unlock(&g_nvc_lk); }
         if (c < NVC_NC && cps[c] && (c != 3 || part)) {
-            nvmtl_nvconv_run_c(e, cps[c], cg[c], (uint32_t)ep | shuf << 8, c == 3, part, nsplit, nar, M * cout);
+            const uint32_t slot = nar - 1;
+            NVMTLBuffer *dst = e->_baObj[slot];
+            const NSUInteger off = e->_baOff[slot];
+            NVMTLBuffer *stage = nvmtl_nvconv_stage(e, slot, nspan, nout);
+            if (stage) [e setBuffer:stage offset:0 atIndex:slot];
+            nvmtl_nvconv_run_c(e, cps[c], cg[c], (uint32_t)ep | shuf << 8, c, part, nsplit, nar, M * cout);
+            if (stage) {
+                [e setBuffer:dst offset:off atIndex:slot];
+                // Full barriers on both sides of the copy also order reuse of the stage.
+                if (nvmtl_vk_cmd_copy_buffer(&e->_cb->_c, &stage->_b, 0, &dst->_b, off, nout * sizeof(float)))
+                    return 0;
+            }
             g_nvc_ran++; return 1;
         }
         return 0;   /* the chosen kernel is gone (cannot happen once built); MPS runs */
@@ -6952,9 +7215,13 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     if (tsb) [e sampleCountersInBuffer:tsb atSampleIndex:0 withBarrier:YES];
     e->_nvcIn = YES; [e dispatchThreadgroups:grid threadsPerThreadgroup:tg]; e->_nvcIn = NO;
     if (tsb) [e sampleCountersInBuffer:tsb atSampleIndex:1 withBarrier:YES];
-    id<MTLBuffer> outBuf = bo[0]; const NSUInteger outOff = [bo[1] unsignedLongValue];
+    id<MTLBuffer> outBuf = e->_baObj[nar - 1]; const NSUInteger outOff = e->_baOff[nar - 1];
     // counters: 8 words per candidate (epilogues 0-6); samples from byte 32 * NVC_NC
     id<MTLBuffer> res = [dev newBufferWithLength:32 * NVC_NC + 48 options:MTLResourceStorageModeShared];
+    if (!res.contents) {
+        pthread_mutex_lock(&g_nvc_lk); [g_nvc_state removeObjectForKey:key]; pthread_mutex_unlock(&g_nvc_lk);
+        return 1; // MPS already encoded the real output. Retry verification later.
+    }
     memset(res.contents, 0, 32 * NVC_NC + 48);
     id<MTLBuffer> partV = cps[3] ? [dev newBufferWithLength:(NSUInteger)partBytes options:MTLResourceStorageModePrivate] : nil;
     const uint32_t n = (uint32_t)nspan;   // compared floats: the whole span, so a strided layer is checked in place
@@ -6975,16 +7242,17 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         e->_nvcIn = NO; e->_ps = saved; e->_tgLen = savedTG;
         [dumps addObject:@[nm, to]];
     };
-    copyOut(@"in", bi[0], [bi[1] unsignedLongValue], nin);
-    copyOut(@"w", bw[0], [bw[1] unsignedLongValue], nwt);
-    if (bb) copyOut(@"b", bb[0], [bb[1] unsignedLongValue], cout);
-    if (br) copyOut(@"res", br[0], [br[1] unsignedLongValue], nres);
+    copyOut(@"in", e->_baObj[0], e->_baOff[0], nin);
+    copyOut(@"w", e->_baObj[1], e->_baOff[1], nwt);
+    if (nar >= 4) copyOut(@"b", e->_baObj[2], e->_baOff[2], cout);
+    if (nar == 5) copyOut(@"res", e->_baObj[3], e->_baOff[3], nres);
     copyOut(@"mps", outBuf, outOff, nspan);
     NSData *kpCopy = dumps ? [NSData dataWithBytes:e->_nvcKP length:e->_nvcKPLen] : nil;
     NSData *cpCopy = dumps ? [NSData dataWithBytes:e->_nvcCP length:e->_nvcCPLen] : nil;
     for (uint32_t pass = 0; pass < NVC_NC; pass++) if (cps[pass] && (pass != 3 || partV))
     for (uint32_t v = 0; v < NVC_NVAR; v++) {
         id<MTLBuffer> scratch = [dev newBufferWithLength:(NSUInteger)nspan * 4 options:MTLResourceStorageModePrivate];
+        if (!scratch) { cps[pass] = nil; break; } // Exclude untested epilogues from availM.
         NVMTLComputePipelineState *saved = e->_ps; NSMutableDictionary *savedTG = e->_tgLen;
         if (nspan != nout) {
             // strided output: start the scratch as MPS's result, so the other concat branch's channels (which this layer
@@ -6997,7 +7265,7 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         [e setBuffer:scratch offset:0 atIndex:nar - 1];
         const NSUInteger ts0 = 2 + 2 * NVC_NVAR * pass + 2 * v;
         if (tsb) [e sampleCountersInBuffer:tsb atSampleIndex:ts0 withBarrier:YES];
-        nvmtl_nvconv_run_c(e, cps[pass], cg[pass], v | shuf << 8, pass == 3, partV, nsplit, nar, M * cout);   // epilogue low byte, depth-to-space above
+        nvmtl_nvconv_run_c(e, cps[pass], cg[pass], v | shuf << 8, pass, partV, nsplit, nar, M * cout);   // epilogue low byte, depth-to-space above
         if (tsb) [e sampleCountersInBuffer:tsb atSampleIndex:ts0 + 1 withBarrier:YES];
         if (v == 0 && !pass) copyOut(@"ours0", scratch, 0, nspan);
         e->_ps = (NVMTLComputePipelineState *)g_nvc_ps[NVC_CMP]; e->_tgLen = nil; e->_nvcIn = YES;
@@ -7013,11 +7281,16 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     { static _Atomic unsigned long issued; const unsigned long k = ++issued; if (k <= 96) nvlog("nvconv: verifying %s (%lu issued)", shape, k); }
     uint32_t availM = 0; for (int c = 0; c < NVC_NC; c++) if (cps[c] && (c != 3 || partV)) availM |= 1u << c;   /* blocks cannot capture arrays */
     [e->_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        // Zero-initialized mismatch counters are meaningless if execution failed.
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+            pthread_mutex_lock(&g_nvc_lk); [g_nvc_state removeObjectForKey:key]; pthread_mutex_unlock(&g_nvc_lk);
+            return;
+        }
         const uint32_t *r = (const uint32_t *)res.contents;
         int pk[NVC_NC] = { 0 };                                  // first verified epilogue + 1, per candidate
         for (int c = 0; c < NVC_NC; c++) for (int v = 0; v < NVC_NVAR && !pk[c] && ((availM >> c) & 1); v++) if (r[8 * c + v] == 0) pk[c] = v + 1;
         int pick = pk[0], anyv = 0; for (int c = 0; c < NVC_NC; c++) anyv |= pk[c] != 0;
-        double tm = -1, tc[NVC_NC] = { -1, -1, -1, -1 };
+        double tm = -1, tc[NVC_NC] = { -1, -1, -1, -1, -1 };
         NSData *ts = tsb ? [tsb resolveCounterRange:NSMakeRange(0, 2 + 2 * NVC_NC * NVC_NVAR)] : nil;
         if (anyv && ts.length == (2 + 2 * NVC_NC * NVC_NVAR) * 8) {
             const uint64_t *t = ts.bytes;
@@ -7031,9 +7304,9 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         const int state = best >= 0 ? best * 100 + pk[best] : (pk[0] && tm < 0) ? pk[0] : anyv ? -2 : -1;
         if (best == 3) { pthread_mutex_lock(&g_nvc_lk); g_nvc_part[key] = partV; pthread_mutex_unlock(&g_nvc_lk); }
         pthread_mutex_lock(&g_nvc_lk); g_nvc_state[key] = @(state); pthread_mutex_unlock(&g_nvc_lk);
-        static const char *cname[NVC_NC] = { "fp32 tiles", "tensor cores", "32x32 tiles", "split-K" };
-        if (anyv) nvmtl_nvc_report("%s %s | MPS %.0f ours %.0f mma %.0f t32 %.0f splitk %.0f x%u (timestamp units; %s)", slower ? "SLOWER" : "FASTER", sh_.UTF8String,
-                                   tm, tc[0], tc[1], tc[2], tc[3], nsplit, best >= 0 ? cname[best] : state > 0 ? "untimed, fp32 tiles taken" : "MPS keeps it");
+        static const char *cname[NVC_NC] = { "fp32 tiles", "tensor cores", "32x32 tiles", "split-K", "pointwise" };
+        if (anyv) nvmtl_nvc_report("%s %s | MPS %.0f ours %.0f mma %.0f t32 %.0f splitk %.0f x%u point %.0f (timestamp units; %s)", slower ? "SLOWER" : "FASTER", sh_.UTF8String,
+                                   tm, tc[0], tc[1], tc[2], tc[3], nsplit, tc[4], best == 4 && up4 ? "up4" : best >= 0 ? cname[best] : state > 0 ? "untimed, fp32 tiles taken" : "MPS keeps it");
         if (!pick) for (int c = 1; c < NVC_NC && !pick; c++) if (pk[c]) pick = 100 * c + pk[c];   // for the VERIFIED line below
         if (pick) { const unsigned long k = ++g_nvc_verified; if (k <= 64 || !(k & (k - 1))) nvlog("nvconv: VERIFIED %s epilogue %d (%lu so far)", sh_.UTF8String, pick - 1, k); }
         nvmtl_nvc_report("%s %s | epilogue %d | mismatches %u %u %u %u %u of %u | mma %u %u t32 %u %u splitk %u %u", pick ? "VERIFIED" : "REFUSED", sh_.UTF8String, pick - 1,
@@ -7144,7 +7417,8 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
         }
     }
     nvmtl_retain_resource(_cb, selected);
-    nvmtl_bind_embedded_enc(_cb, NVMTL_SET_VERTEX, _ps->_function, self);
+    // Cleared slots have a nil object. Borrow the encoder's binding arrays directly.
+    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, _ps->_function, _baObj, _baOff);
     return selected;
 }
 static int nvmtl_zprobe_on(void);
@@ -7225,7 +7499,7 @@ static int nvmtl_zprobe_on(void);
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i {
     if (i == 23 && len <= sizeof _nvcKP && bytes) { memcpy(_nvcKP, bytes, len); _nvcKPLen = (uint32_t)len; }
-    else if (i == 29 && len == sizeof _nvcCP && bytes) { memcpy(_nvcCP, bytes, len); _nvcCPLen = (uint32_t)len; }
+    else if (i == 29 && (len == sizeof _nvcCP || len == 144) && bytes) { memcpy(_nvcCP, bytes, len); _nvcCPLen = (uint32_t)len; }
     size_t roff = 0;
     const BOOL dupable = _cb && bytes && len && len <= NVMTL_G79_DUPMAX && i < NVMTL_G79_DUPIDX && nvmtl_g79_on(NVMTL_G79_DUP);
     if (dupable && _cb->_g79BRing[i] && _cb->_g79BLen[i] == len && !memcmp(_cb->_g79B[i], bytes, len)) {
@@ -7309,6 +7583,7 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+    if (_nvcBlock) nvmtl_block_flush(self);
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (nvmtl_sass_tables_wanted()) {
         if (!_sassTextures) _sassTextures = [NSMutableDictionary new];
@@ -7400,10 +7675,19 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     [self nvmtlMarkWrittenBuffers];
+    if (_nvcBlock) {
+        // Look ahead only through proven replacements. An unverified layer
+        // must run its own reference after pending writes have been emitted.
+        if (_ps && !_ps->_sassKernel &&
+            ((_nvcBlock->count == 1 && _ps->_dwMode == NVMTL_DW_TILE1 && nvmtl_dw_try(self, grid, tg)) ||
+             (_nvcBlock->count == 2 && _nvcKPLen == 528 && nvmtl_nvconv_try(self, grid, tg)))) return;
+        nvmtl_block_flush(self);
+    }
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
+    if (!_nvcIn && _ps && _ps->_dwMode && nvmtl_dw_try(self, grid, tg)) return;
     if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) return;
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
@@ -7417,14 +7701,13 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     [self nvmtlE78Barrier:NO];
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) {
         uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
-        nvmtl_cbt_kernel(_cb, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL);
-        nvmtl_vk_dispatch_label(_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL);
-        nvmtl_vk_dispatch_key(_ps ? nvmtl_function_spv_fnv(_ps->_function) : 0, _ps ? nvmtl_function_air_key(_ps->_function) : 0);
+        nvmtl_dispatch_context(_cb, _ps);
         nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
     }
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
+    if (_nvcBlock) nvmtl_block_flush(self);
     [self nvmtlMarkWrittenBuffers];
     if (_ps && _ps->_sassKernel) {
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
@@ -7442,9 +7725,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     [self nvmtlE78Barrier:NO];
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) {
         uint32_t lr[3]; nvmtl_tg_reshape(_ps, l, lr);
-        nvmtl_cbt_kernel(_cb, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL);
-        nvmtl_vk_dispatch_label(_ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL);
-        nvmtl_vk_dispatch_key(_ps ? nvmtl_function_spv_fnv(_ps->_function) : 0, _ps ? nvmtl_function_air_key(_ps->_function) : 0);
+        nvmtl_dispatch_context(_cb, _ps);
         nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, lr);
     }
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
@@ -7543,6 +7824,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     nvlog("GPU ICB compute: %lu indirect dispatch(es) recorded for %u slot(s), %lu candidate kernel(s); commands recorded with another threadgroup size do not run", (unsigned long)run, slots, (unsigned long)cands.count);
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
+    if (_nvcBlock) nvmtl_block_flush(self);
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("compute executeCommandsInBuffer: nil"); return; }
     NSUInteger n = 0;
@@ -7558,6 +7840,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     nvlog("compute executeCommandsInBuffer: replayed %lu of %lu slot(s)", (unsigned long)n, (unsigned long)r.length);
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)ib indirectBufferOffset:(NSUInteger)ioff {
+    if (_nvcBlock) nvmtl_block_flush(self);
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb; NVMTLBuffer *rb = (NVMTLBuffer *)ib;
     const uint32_t slots = b ? nvmtl_icb_slots(b->_cmds.count) : 0;
     if (!b || !rb || !slots || ioff + 8 > rb.length || (ioff & 3)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
@@ -7611,6 +7894,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
+    if (_nvcBlock) nvmtl_block_flush(self);
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
     if (_cb) {
@@ -7630,9 +7914,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     if (nvmtl_vk_tg_reject(l, NULL, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, selected->_p.lin)) return;
     [self nvmtlE78Barrier:YES];
     if (![self nvmtlPrepareIndirectImages]) return;
-    nvmtl_cbt_kernel(_cb, selected->_function ? selected->_function->_fname.UTF8String : NULL);
-    nvmtl_vk_dispatch_label(selected->_function ? selected->_function->_fname.UTF8String : NULL);
-    nvmtl_vk_dispatch_key(nvmtl_function_spv_fnv(selected->_function), nvmtl_function_air_key(selected->_function));
+    nvmtl_dispatch_context(_cb, selected);
     nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
     if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
 }
@@ -7674,17 +7956,20 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) [self useResource:r[i] usage:u]; }
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
-- (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
+- (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { if (_nvcBlock) nvmtl_block_flush(self); nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    if (_nvcBlock) nvmtl_block_flush(self);
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); } }
-- (void)updateFence:(id<MTLFence>)f {}
-- (void)waitForFence:(id<MTLFence>)f { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)updateFence:(id<MTLFence>)f { if (_nvcBlock) nvmtl_block_flush(self); }
+- (void)waitForFence:(id<MTLFence>)f { if (_nvcBlock) nvmtl_block_flush(self); nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {
+    if (_nvcBlock) nvmtl_block_flush(self);
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); } }
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)sp {}
 - (void)endEncoding {
+    if (_nvcBlock) nvmtl_block_flush(self);
     if (nvmtl_g79_on(NVMTL_G79_ENC)) {
         if (_e78NDisp) { _cb->_g79C2C = YES; if ((_e78Loose || _g79Bar) && nvmtl_hz_mode() != 1) _cb->_g79Owed = YES; }
         _e78Loose = NO; _g79Bar = NO;
@@ -7699,7 +7984,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     // this point, as in Apple's encoders. WAS: kept until dealloc, which MPS defers to the completion handler; by then
     // Espresso had recycled the objects they named and .cxx_destruct released freed memory (mediaanalysisd, issue #107).
     for (unsigned k = 0; k < NVMTL_NBUFAT; k++) { _baObj[k] = nil; _baN[k] = 0; }
-    _samplers = nil; _tgLen = nil; _e78Key = nil;
+    _samplers = nil; _tgLen = nil; _e78Key = nil; _nvcStage = nil;
 }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
@@ -8107,7 +8392,11 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     for (NSUInteger i = 0; i < n; i++) nvmtl_retain_resource(self, r[i]);
 }
 - (NSMutableDictionary *)userDictionary {
-    @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
+    // MPSGraph queries this on every encoder. Only publication on this buffer needs serialization.
+    os_unfair_lock_lock(&_userDictionaryLock);
+    if (!_userDictionary) _userDictionary = [NSMutableDictionary new];
+    os_unfair_lock_unlock(&_userDictionaryLock);
+    return _userDictionary;
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     nvmtl_cb_track_resources(self);

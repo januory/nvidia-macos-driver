@@ -56,6 +56,8 @@ hz_fn = objs[objs.index('typedef struct { uint32_t buf; uint64_t tex[2]; } nvmtl
              objs.index('static void nvmtl_hz_render_writes(')]
 ps_wr = objs[objs.index('static uint32_t nvmtl_spirv_writable_buffers('):objs.index('static void nvmtl_hz_compute_writes(')]
 mark_wr = objs[objs.index('- (void)nvmtlMarkWrittenBuffers {'):objs.index('- (void)dispatchThreadgroups:(MTLSize)grid')]
+user_dict = objs[objs.index('- (NSMutableDictionary *)userDictionary {'):
+                 objs.index('- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:')]
 tg_len = objs[objs.rindex('- (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {'):
               objs.index('// GPU-encoded dispatches (NVMTL_GPU_ICB=1).')]
 
@@ -93,8 +95,16 @@ static NSDictionary *nvmtl_function_reflection(NVMTLFunction *fn) { return fn ? 
 @end
 @implementation NVMTLComputePipelineState @end
 
-@interface NVMTLCommandBuffer : NSObject { @public NVMTLResSet *_resources; } @end
-@implementation NVMTLCommandBuffer @end
+@interface NVMTLCommandBuffer : NSObject {
+    NSMutableDictionary *_userDictionary;
+    os_unfair_lock _userDictionaryLock;
+    @public NVMTLResSet *_resources;
+}
+- (NSMutableDictionary *)userDictionary;
+@end
+@implementation NVMTLCommandBuffer
+''' + user_dict + r'''
+@end
 
 @interface NVMTLBuffer : NSObject @end
 @implementation NVMTLBuffer @end
@@ -176,7 +186,17 @@ int main(void) { @autoreleasepool {
     NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
     ps->_function = fn;
 
+    NVMTLCommandBuffer *shared = [NVMTLCommandBuffer new];
+    // Concurrent first access must publish one dictionary, private to this buffer.
+    void *results[128];
+    void **seen = results;
+    dispatch_apply(128, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        seen[i] = (__bridge void *)[shared userDictionary];
+    });
+    assert(seen[0]);
+    for (int i = 1; i < 128; i++) assert(seen[i] == seen[0]);
     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+    assert([shared userDictionary] != [cb userDictionary]);
     cb->_resources = [NVMTLResSet new];
     NVMTLComputeCommandEncoder *enc = [NVMTLComputeCommandEncoder new];
     enc->_cb = cb; enc->_ps = ps;

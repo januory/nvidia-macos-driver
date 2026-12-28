@@ -284,6 +284,11 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
 void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn) return;
+    // Even a kernel with no bindings must restore any sampler parked by its predecessor.
+    if (__atomic_load_n(&fn->_noEmbeddedBindings, __ATOMIC_RELAXED)) {
+        nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
+        return;
+    }
     NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
@@ -297,7 +302,10 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, [pair[0] unsignedIntValue], &s->_s))
             nvlog("static sampler slot %@: bind FAILED", pair[0]);
     }
-    if (!embedded.count) return;
+    if (!embedded.count) {
+        if (!statics.count) __atomic_store_n(&fn->_noEmbeddedBindings, 1, __ATOMIC_RELAXED);
+        return;
+    }
     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     extern void nvmtl_vk_emb_note(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count * 3 <= 480, embSurf = NO;
@@ -385,14 +393,4 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         }
     }
     nvmtl_vk_emb_note(&cb->_c, set, (embKeyed && !embSurf) ? (__bridge void *)fn : NULL, embKey, embN);
-}
-// the compute encoder keeps its bindings as index -> (buffer, offset, ...) arrays; the tables are built only for a
-// kernel that has embedded arguments
-void nvmtl_bind_embedded_enc(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLComputeCommandEncoder *e)
-{
-    NVMTLBuffer *bufs[NVMTL_NBUFAT] = { nil }; NSUInteger offs[NVMTL_NBUFAT] = { 0 };
-    if (e && fn && nvmtl_embedded_plan(fn).count)
-        for (NSUInteger i = 0; i < NVMTL_NBUFAT; i++)
-            if (e->_baN[i] && e->_baObj[i]) { bufs[i] = e->_baObj[i]; offs[i] = e->_baOff[i]; }
-    nvmtl_bind_embedded(cb, set, fn, bufs, offs);
 }

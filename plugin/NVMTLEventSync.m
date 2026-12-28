@@ -24,7 +24,7 @@
     BOOL claimed;
     BOOL submittingAhead;
     NSArray<NVMTLBuffer *> *copyInputs;
-    BOOL copyInputsPrepared, hasHostCopies;
+    BOOL copyInputsPrepared, hasHostCopies, hasHeapPins;
 }
 @end
 static _Atomic unsigned gsub_inflight;
@@ -650,7 +650,7 @@ static void nvmtl_gsub_census(void) {
 }
 // A texture over a copy-backed buffer must refresh the same bytes as a direct
 // buffer binding. Keep direct managed-buffer writeback and copy each backing once.
-static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL writtenOnly) {
+static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL writtenOnly, BOOL *hasHeapPins) {
     static SEL cachedWrittenSel;
     SEL writtenSel = NULL;
     if (writtenOnly) {
@@ -665,7 +665,8 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
     for (id resource in resources) {
         if ([resource isKindOfClass:[NVMTLHeapPin class]]) {   // a used heap: its members with a host copy
             NVMTLHeapPin *pin = resource;
-            NSArray *nested = nvmtl_submission_copies([NSSet setWithArray:[pin allCopyCandidates]], writtenOnly);
+            if (hasHeapPins) *hasHeapPins = YES;
+            NSArray *nested = nvmtl_submission_copies([NSSet setWithArray:[pin allCopyCandidates]], writtenOnly, NULL);
             if (nested.count) { if (!copies) copies = [NSMutableSet new]; [copies addObjectsFromArray:nested]; }
             continue;
         }
@@ -700,7 +701,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         __atomic_store_n(&cachedMutableSel, mutableSel, __ATOMIC_RELAXED);
     }
     BOOL queryMutable = [part->resources respondsToSelector:mutableSel];
-    part->copyInputs = nvmtl_submission_copies(part->resources, NO);
+    part->copyInputs = nvmtl_submission_copies(part->resources, NO, &part->hasHeapPins);
     for (NVMTLBuffer *buffer in part->copyInputs) {
         if (buffer->_hostPtr && !nvmtl_owned_host_shadow_buf(buffer) &&
             (!queryMutable || ((BOOL (*)(id, SEL, id))[part->resources methodForSelector:mutableSel])(part->resources, mutableSel, buffer))) {
@@ -893,11 +894,13 @@ static void nvmtl_gsub_ahead_pass1(void) {
                 result = nvmtl_vk_submit_begin(&part->commands, f);
                 if (!result) {
                     [self nvmtlMarkScheduled];
+                    BOOL more;
                     @synchronized ([NVMTLCommandBuffer class]) {
                         if (_nextSubmit <= _nextPart) _nextSubmit = _nextPart + 1;
                         nvmtl_evfold_promise_part(part);
+                        more = _nextSubmit < _parts.count || nvmtl_pending_buffers.count > 1;
                     }
-                    if (nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
+                    if (more && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
                     result = nvmtl_vk_submit_finish(f);
                 }
                 // Retain uncertain submission state on an error, as the ahead
@@ -914,10 +917,15 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (published) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
-            NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
-            if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
-            for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+            if (part->surfaces.count) {
+                NSMutableArray *settled = [NSMutableArray new];
+                for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+                if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+            }
+            // The input scan covers every possible copy backing in a sealed part.
+            // Heap membership can change, so always revisit pinned heaps.
+            if (!part->copyInputsPrepared || part->hasHeapPins || part->copyInputs.count)
+                for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES, NULL)) nvmtl_buffer_sync_out(buffer);
             nvmtl_part_publish_host(part);
         }
         if (!published) {
@@ -1043,8 +1051,12 @@ static void nvmtl_wake_pump(BOOL requestAhead) {
                 nvmtl_vk_clock_refresh();
                 NSArray *batch; uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
-                    if (nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
                     batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
+                    // A single unsplit buffer has no successor to overlap with its fence.
+                    // A concurrent commit still wakes the ahead lane under this lock.
+                    NVMTLCommandBuffer *first = batch.firstObject;
+                    if ((batch.count > 1 || (first && first->_parts.count > 1)) && nvmtl_gsub_ahead_on())
+                        nvmtl_ahead_kick();
                 }
                 BOOL progress = NO;
                 for (NVMTLCommandBuffer *cb in batch) {

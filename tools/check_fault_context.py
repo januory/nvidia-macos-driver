@@ -21,7 +21,9 @@ hooks = [
     ("nvmtl_vk.c", r"nvmtl_image_grace_reap\(\);", 1),                                       # NVMTL_IMAGE_GRACE: dead images reaped as submits finish
     ("nvmtl_vk.c", r"c->fx_seq = nvmtl_life_submit\(\);", 1),
     ("nvmtl_vk.c", r"fault context: this command buffer's address page", 1),   # the binding-table pages by GPU address at device loss
-    ("NVMTLObjects.m", r"nvmtl_vk_dispatch_key\(", 2),                        # both compute dispatch paths carry the kernel hash
+    ("NVMTLObjects.m", r"nvmtl_dispatch_context\(_cb, _ps\);", 2),              # both direct compute paths
+    ("NVMTLObjects.m", r"nvmtl_dispatch_context\(_cb, selected\);", 1),         # indirect uses the selected variant
+    ("NVMTLObjects.m", r"if \(records\) nvmtl_vk_dispatch_key\(nvmtl_function_spv_fnv\(fn\), nvmtl_function_air_key\(fn\)\);", 1),
     ("NVMTLDevice.m", r"nvlog_every\(\"pipeline key:", 1),                      # never throttled
     ("nvmtl_vk.c", r"nvmtl_heap_binding_refused\(", 4),
     ("nvmtl_vk.c", r"VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &si, NULL, NULL \}", 1),   # a dropped slot's storage descriptor goes back to the dummy                        # definition + compute + vertex + fragment: a module indexing a heap binding the heap lacks never runs

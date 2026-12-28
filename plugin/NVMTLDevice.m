@@ -236,6 +236,7 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+#include "nvmtl_depthwise.h"
 #import "NVMTLLibraryLoad.h"
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
@@ -3050,6 +3051,12 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,
               g_app_profile->shader_from, g_app_profile->shader_to);
+    } else if (([f->_fname isEqualToString:@"depthwiseConv3d_cFirst"] ||
+                [f->_fname isEqualToString:@"depthwiseConv_3x3"]) &&
+               strstr(nvmtl_vk_device_name(), "NVK GA10")) {
+        NSData *digest = nvmtl_lib_sha256(f->_spirv);
+        if (digest.length == 32) ps->_dwMode = nvmtl_dw_program(digest.bytes);
+        if (ps->_dwMode) ps->_dwResults = [NSMutableDictionary new];
     }
     nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
           f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);

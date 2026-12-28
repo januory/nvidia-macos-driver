@@ -76,28 +76,32 @@ int main(void) { @autoreleasepool {
     NVMTLTexture *ordinary=[NVMTLTexture new];
     NSSet *resources=[NSSet setWithObjects:texture,view,ordinary,nil];
     memset(cpu,71,16); // CPU edits after buffer/texture creation.
-    for (NVMTLBuffer *b in nvmtl_submission_copies(resources,NO)) nvmtl_buffer_sync_in(b);
+    for (NVMTLBuffer *b in nvmtl_submission_copies(resources,NO,NULL)) nvmtl_buffer_sync_in(b);
     assert(uploads==1 && !memcmp(cpu,gpu,16));
     memset(cpu,93,16); // Read-only textures must not copy stale GPU pixels back.
-    for (NVMTLBuffer *b in nvmtl_submission_copies(resources,YES)) nvmtl_buffer_sync_out(b);
+    for (NVMTLBuffer *b in nvmtl_submission_copies(resources,YES,NULL)) nvmtl_buffer_sync_out(b);
     assert(downloads==0 && cpu[0]==93);
     view->_usage=MTLTextureUsageShaderWrite; memset(gpu,107,16);
-    for (NVMTLBuffer *b in nvmtl_submission_copies(resources,YES)) nvmtl_buffer_sync_out(b);
+    for (NVMTLBuffer *b in nvmtl_submission_copies(resources,YES,NULL)) nvmtl_buffer_sync_out(b);
     assert(downloads==1 && !memcmp(cpu,gpu,16));
     view->_usage=MTLTextureUsageUnknown;
-    assert(nvmtl_submission_copies(resources,YES).count==1);
+    assert(nvmtl_submission_copies(resources,YES,NULL).count==1);
     view->_usage=MTLTextureUsageRenderTarget;
-    assert(nvmtl_submission_copies(resources,YES).count==1);
+    assert(nvmtl_submission_copies(resources,YES,NULL).count==1);
     resources=[NSSet setWithObjects:buffer,texture,view,nil];
-    assert(nvmtl_submission_copies(resources,NO).count==1);
-    assert(nvmtl_submission_copies(resources,YES).count==1);
+    assert(nvmtl_submission_copies(resources,NO,NULL).count==1);
+    assert(nvmtl_submission_copies(resources,YES,NULL).count==1);
     NVMTLBuffer *managed=[NVMTLBuffer new];
     managed->_b=(Buffer){gpu,16}; managed->_shadow=(Buffer){shadow,16}; managed->_syncOut=1;
-    for (NVMTLBuffer *b in nvmtl_submission_copies([NSSet setWithObject:managed],YES)) nvmtl_buffer_sync_out(b);
+    for (NVMTLBuffer *b in nvmtl_submission_copies([NSSet setWithObject:managed],YES,NULL)) nvmtl_buffer_sync_out(b);
     assert(managedCopies==1 && !managed->_syncOut && !memcmp(gpu,shadow,16));
     NVMTLBuffer *imported=[NVMTLBuffer new]; imported->_b=(Buffer){gpu,16};
-    assert(!nvmtl_submission_copies([NSSet setWithObjects:imported,ordinary,nil],NO));
-    assert(!nvmtl_submission_copies([NSSet set],YES));
+    assert(!nvmtl_submission_copies([NSSet setWithObjects:imported,ordinary,nil],NO,NULL));
+    assert(!nvmtl_submission_copies([NSSet set],YES,NULL));
+    BOOL pinned = NO;
+    assert(!nvmtl_submission_copies([NSSet setWithObject:ordinary],NO,&pinned) && !pinned);
+    // An empty pin today still needs a new membership scan on completion.
+    assert(!nvmtl_submission_copies([NSSet setWithObject:[NVMTLHeapPin new]],NO,&pinned) && pinned);
     // A Shared buffer with a VRAM working copy (NVMTL_SHARED_VRAM=1): the first submit uploads it whole, later submits only
     // the pages the CPU changed, and the GPU's result comes back into the caller's pages.
     { enum { N = 3 * 4096 };
@@ -128,7 +132,7 @@ typedef struct { int unused; } nvmtl_inflight;
     id waitEvent, signalEvent; uint64_t value;
     BOOL waitFolded, aheadEmpty, claimed, submittingAhead; int submissionError; unsigned encoders;
     nvmtl_inflight *inflight;
-    NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies;
+    NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies, hasHeapPins;
 } @end
 @implementation NVMTLSubmissionPart @end
 @interface NVMTLTexture (Publication)
@@ -187,6 +191,7 @@ static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return subm
 // the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands
 static int nvmtl_vk_submit_finish(nvmtl_inflight *f) { (void)f; waits++; if (!submitResult) memset(testGPU,writtenPixel,16); return submitResult; }
+static NSArray *nvmtl_pending_buffers;
 static BOOL nvmtl_gsub_ahead_on(void) { return NO; }
 static void nvmtl_ahead_kick(void) {}
 static void nvmtl_wake_pump(BOOL requestAhead) { assert(!requestAhead); }

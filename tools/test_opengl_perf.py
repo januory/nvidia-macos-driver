@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise production OpenGL descriptor reuse, encoder defaults and resource-cache lifetime without a GPU."""
+"""Exercise descriptor reuse, encoder defaults and resource-cache lifetime without a GPU."""
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-vk = (ROOT / 'plugin/nvmtl_vk.c').read_text()
+vk = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'plugin/nvmtl_vk.c').read_text()
 objects = (ROOT / 'plugin/NVMTLObjects.m').read_text()
 header = (ROOT / 'plugin/NVMTLObjects.h').read_text()
 
@@ -15,11 +16,13 @@ def section(text, start, end):
     return text[text.index(start):text.index(end, text.index(start))]
 
 
-cache = section(vk, 'static VkDescriptorSet nvmtl_snapshot_set_c(', '\nint nvmtl_vk_bind_buffer(')
+cache_start = ('static int nvmtl_compute_set_key_init(' if 'static int nvmtl_compute_set_key_init(' in vk
+               else 'static VkDescriptorSet nvmtl_snapshot_set_c(')
+cache = section(vk, cache_start, '\nint nvmtl_vk_bind_buffer(')
 macros = section(vk, '#define NVMTL_NBUF ', '#define NVMTL_DISPATCH_PC_BYTES')
 # The slot type and the handle check come from the plugin: the GL uniform path reads its slot through
 # nvmtl_slot_checked, so a hand copy here would test a slot read the plugin no longer does.
-slots = '#define nvlog(...) ((void)0)\n' + section(vk, 'enum { NVMTL_SLOT_NONE', '#define NVMTL_EMB_KEYMAX')
+slots = '#define nvlog(...) ((void)0)\n' + section(vk, 'enum { NVMTL_SLOT_NONE', '// The model asks for')
 fixture = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -35,29 +38,30 @@ fixture = r'''
 enum { NVMTL_E78_H3, E78C_SETREUSE, E78C_SETNEW };
 ''' + slots + r'''
 static nvk_buffer g_dummyBuf={.buf=(void *)1,.size=256};
-typedef struct {
-    nvmtl_slot s[2][NVMTL_NBIND];
-    uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2];
-    uint64_t lastw[2][4], chg[2][4], lasttb[2][4]; uint32_t lastdyn[2]; void *lasttab[2];
-    uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
-} nvmtl_bindtable;
+uint64_t nvmtl_vk_buffer_address(nvk_buffer *b) { assert(b==&g_dummyBuf); return 0xd000; }
+''' + section(vk, 'static inline void nvmtl_snapshot_buffer_slots(', 'static inline void nvmtl_snapshot_texture_slots(') + r'''
+static uint64_t copied[NVMTL_BIND_WORDS];
+static void nvmtl_hz_slot_bound(nvk_cmdbuf *c, nvmtl_bindtable *t, uint32_t set,
+                                uint32_t binding, uint32_t kind, const void *h) {}
 typedef struct { nvk_buffer buffer; } nvmtl_address_page;
 static int enabled=1, dynamic=1, snapshots, allocations, copies;
 static int nvmtl_enc78_on(int flag) { return enabled; }
 static int nvmtl_table_ubo(void) { return dynamic; }
-static int nvmtl_dirty_only_on(void) { return 1; }
 static void nvmtl_enc78_count(int key, int count) {}
 static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBufferInfo *out) {
     snapshots++;
     nvmtl_address_page *page=c->address_pages;
     if (!(c->address_count % NVMTL_TABLES_PER_PAGE)) page->buffer.buf=(void *)((uintptr_t)page->buffer.buf+1);
     *out=(VkDescriptorBufferInfo){(VkBuffer)page->buffer.buf,(c->address_count++ % NVMTL_TABLES_PER_PAGE)*256,256};
+    if (page->buffer.map)
+        nvmtl_snapshot_buffer_slots(c->table, which, (uint64_t *)((uint8_t *)page->buffer.map+out->offset));
     return 0;
 }
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t hi,
         const uint64_t *mask, const uint64_t *tb, VkDescriptorSet from, const uint64_t *cm,
-        const VkDescriptorBufferInfo *uniform) {
+        const VkDescriptorBufferInfo *uniform, int compute) {
     allocations++; copies += from != VK_NULL_HANDLE;
+    if (cm) memcpy(copied, cm, sizeof copied);
     c->dyn_out[which]=0; c->tab_out[which]=NULL;
     if (NVMTL_E78_HAS(mask,NVMTL_ADDRESS_BINDING)) {
         VkDescriptorBufferInfo ai; assert(!nvmtl_address_snapshot(c,which,&ai));
@@ -68,14 +72,194 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     return set;
 }
 static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint32_t hi, const uint64_t *tb) {
-    return nvmtl_snapshot_set_md(c,which,hi,NULL,tb,VK_NULL_HANDLE,NULL,NULL);
+    return nvmtl_snapshot_set_md(c,which,hi,NULL,tb,VK_NULL_HANDLE,NULL,NULL,0);
 }
 '''
+fixture += section(vk, 'static int nvmtl_bind_slot(', 'int nvmtl_vk_emb_same(')
+fixture += section(vk, 'static inline void nvmtl_snapshot_texture_slots(', 'static int nvmtl_address_snapshot(')
+fixture += r"""
+static void nvmtl_bl_forget(const void *view) {}
+static void VKAPI_CALL destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {}
+static PFN_vkDestroyImageView g_bl_real_destroy_view = destroy_view;
+""" + section(vk, 'static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(', '\nvoid nvmtl_bl_hook_destroy(') + '\n'
 # The mask helpers start at nvmtl_spirv_bmask_x's forward declaration: nvmtl_spirv_bmask calls it, and it logs whether
 # the framebuffer-fetch set is skipped, so a no-op nvlog stands in for the plugin's logger here.
 mask = '#define nvlog(...) ((void)0)\n' + section(vk, 'static int nvmtl_spirv_bmask_x(const void *p, size_t n, uint64_t out[4], int skip_fetch);', '\nenum { NVMTL_SLOT_NONE')
+fixture += section(vk, '#define NVMTL_DESC_BATCH_MAX', 'static VkDescriptorSet nvmtl_snapshot_set_m(')
 checks = r'''
-int main(void) {
+static void alternating_buffers(void) {
+    uint64_t storage[16][NVMTL_NBUF]={0};
+    nvmtl_bindtable table={0}; nvk_setref sets[16]={0};
+    nvmtl_address_page page={.buffer={.buf=(void *)20,.map=storage}};
+    nvk_cmdbuf c={.table=&table,.sets=sets,.address_pages=&page,.address_count=1};
+    nvk_pipeline p={.mod=(void *)1,.bmask_ok=1,.bmask={1}};
+    p.bmask[NVMTL_ADDRESS_BINDING>>6]=1ull<<(NVMTL_ADDRESS_BINDING&63);
+    VkDescriptorSet saved[2]={0};
+    for (unsigned i=0; i<10; i++) {
+        unsigned side=i&1;
+        uintptr_t h=0x110000+side*0x1000;
+        assert(!nvmtl_bind_slot(&c,0,0,NVMTL_SLOT_BUF,(void *)h,0));
+        table.s[0][0].address=h;
+        // Slot 31 is indirect. It is absent from the descriptor mask.
+        assert(!nvmtl_bind_slot(&c,0,31,NVMTL_SLOT_BUF,(void *)0x200000,i==4 ? 256 : 0));
+        table.s[0][31].address=i==5 ? 0x300000 : 0x200000;
+        if (i==8) assert(!nvmtl_bind_slot(&c,0,NVMTL_NBUF+7,NVMTL_SLOT_TEX,(void *)0x400000,0));
+        VkDescriptorSet s=nvmtl_snapshot_set_c(&c,0,&p);
+        if (i<2) saved[side]=s;
+        assert(s && s==saved[side]);
+        unsigned slot=c.dyn_out[0]/256;
+        assert(storage[slot][0]==h && storage[slot][30]==0xd000);
+        assert(storage[slot][31]==(i==4 ? 0x200100 : i==5 ? 0x300000 : 0x200000));
+        if (i==4 || i==5 || i>=8) assert(slot>2);
+        else assert(slot==1+side);
+    }
+    assert(allocations==2 && snapshots==6);
+    allocations=snapshots=copies=0;
+    puts("PASS: buffer-only repeats reuse the exact table, indirect changes and textures force fresh snapshots");
+}
+static void texture_slots(void) {
+    nvmtl_bindtable table={0}; nvk_setref sets[16]={0};
+    nvk_cmdbuf c={.table=&table,.sets=sets};
+    void *view=(void *)0x110000;
+    uint64_t entries[NVMTL_NTEX];
+    for (unsigned set=0; set<2; set++) {
+        nvk_pipeline p={.bmask_ok=1};
+        p.stex_hi[set]=NVMTL_NSTEX;
+        unsigned slots[]={255,256,319,320};
+        for (unsigned j=0; j<4; j++) {
+            unsigned i=slots[j];
+            assert(!nvmtl_bind_slot(&c,set,i,NVMTL_SLOT_TEX,view,0));
+            assert(table.chg[set][i>>6] & (1ull<<(i&63)));
+            assert(!table.texture_end[set]);
+            assert(!table.chg[1-set][0] && !table.chg[1-set][1]);
+        }
+        VkDescriptorSet first=nvmtl_snapshot_set_c(&c,set,&p);
+        assert(!nvmtl_bind_slot(&c,set,320,NVMTL_SLOT_TEX,(void *)0x120000,0));
+        VkDescriptorSet updated=nvmtl_snapshot_set_c(&c,set,&p);
+        assert(first && updated && first!=updated);
+        p.bmask[0]=1;
+        assert(nvmtl_snapshot_set_c(&c,set,&p)!=updated && copies==1);
+        for (unsigned i=NVMTL_STEX_BASE; i<NVMTL_NBIND; i++)
+            assert(copied[i>>6] & (1ull<<(i&63)));
+
+        // Recycled pages have nonzero contents even for a buffer-only pass.
+        memset(entries,0xff,sizeof entries);
+        nvmtl_snapshot_texture_slots(&table,set,entries);
+        for (unsigned i=0; i<NVMTL_NTEX; i++) assert(!entries[i]);
+        unsigned index=set ? 127 : 2, b=NVMTL_NBUF+index;
+        assert(!nvmtl_bind_slot(&c,set,b,NVMTL_SLOT_TEX,view,0));
+        table.s[set][b].size=123;
+        memset(entries,0xff,sizeof entries);
+        nvmtl_snapshot_texture_slots(&table,set,entries);
+        for (unsigned i=0; i<NVMTL_NTEX; i++) assert(entries[i]==(i==index ? 123 : 0));
+        assert(!nvmtl_bind_slot(&c,set,b,NVMTL_SLOT_TEXBUF,view,0));
+        nvmtl_snapshot_texture_slots(&table,set,entries);
+        assert(!entries[index]);
+        nvmtl_snapshot_set_c(&c,set,&p);
+        allocations=snapshots=copies=0;
+    }
+    puts("PASS: both sets track storage through slot 320 and fully overwrite recycled texture tables");
+}
+static void inline_buffer_reuse(void) {
+    nvmtl_bindtable table={0}; nvmtl_address_page page={.buffer.buf=(void *)20}; nvk_setref sets[16]={0};
+    nvk_cmdbuf c={.table=&table,.sets=sets,.address_pages=&page,.address_count=1};
+    nvk_pipeline p={.bmask_ok=1};
+    const uint64_t address = 1ull << (NVMTL_ADDRESS_BINDING & 63);
+    const unsigned word = NVMTL_ADDRESS_BINDING >> 6;
+    p.bmask[0]=1; p.bmask[word]=address;
+    allocations=snapshots=0;
+    VkDescriptorSet mixed=nvmtl_snapshot_set_c(&c,0,&p);
+    assert(allocations==1 && snapshots==1);
+    table.dirty[0]=1; table.chg[0][0]=1ull<<1;
+    assert(nvmtl_snapshot_set_c(&c,0,&p)==mixed && allocations==1 && snapshots==2);
+    assert(c.dyn_out[0]==2*256);
+
+    // A subset pipeline can leave the saved table in place. Keep its offset current for the next reader.
+    p.bmask[word]=0;
+    table.dirty[0]=1; table.chg[0][0]=1ull<<1;
+    assert(nvmtl_snapshot_set_c(&c,0,&p)==mixed && allocations==1 && snapshots==3);
+    p.bmask[word]=address;
+    assert(nvmtl_snapshot_set_c(&c,0,&p)==mixed && c.dyn_out[0]==3*256);
+
+    // Preserve the whole saved mask even when the current pipeline does not read one of its direct buffers.
+    p.bmask[0]=0;
+    table.dirty[0]=1; table.chg[0][0]=1;
+    assert(nvmtl_snapshot_set_c(&c,0,&p)!=mixed && allocations==2);
+    p.bmask[0]=1;
+    nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==3);
+    allocations=snapshots=copies=0;
+    puts("PASS: inline bytes update the address offset alongside unchanged direct descriptors");
+}
+static void repeated_compute_bindings(void) {
+    nvmtl_bindtable table={0}; nvmtl_address_page page={.buffer.buf=(void *)20}; nvk_setref sets[24]={0};
+    nvk_cmdbuf c={.table=&table,.sets=sets,.address_pages=&page,.address_count=1};
+    nvk_pipeline p={.mod=(void *)1,.bmask_ok=1,.stex_hi={1,0}};
+    p.bmask[NVMTL_ADDRESS_BINDING>>6]=1ull<<(NVMTL_ADDRESS_BINDING&63);
+    p.bmask[0]=1ull<<NVMTL_NBUF;
+    VkDescriptorSet saved[2]={0};
+    for (unsigned i=0; i<8; i++) {
+        unsigned side=i&1;
+        table.s[0][NVMTL_NBUF]=(nvmtl_slot){.kind=NVMTL_SLOT_TEX,.h=(void *)(uintptr_t)(0x110000 + side*0x1000)};
+        table.s[0][NVMTL_STEX_BASE]=(nvmtl_slot){.kind=NVMTL_SLOT_TEX,.h=(void *)(uintptr_t)(0x220000 - side*0x1000)};
+        table.dirty[0]=1; table.chg[0][0]=1ull<<NVMTL_NBUF;
+        VkDescriptorSet set=nvmtl_snapshot_set_c(&c,0,&p);
+        if (i<2) saved[side]=set;
+        else assert(set==saved[side]);
+        assert(c.dyn_out[0]==(i+1)*256);
+    }
+    assert(saved[0]!=saved[1] && allocations==2 && snapshots==8);
+
+    // The address table changed backing, so old descriptors may not describe it.
+    c.address_count=256; table.dirty[0]=1; table.chg[0][0]=1;
+    VkDescriptorSet rolled=nvmtl_snapshot_set_c(&c,0,&p);
+    assert(rolled!=saved[1] && allocations==3 && !c.dyn_out[0]);
+    // Same handle but a different descriptor type or writable storage view needs a new set.
+    p.tbany=1; p.tbm[0][0]=1;
+    assert(nvmtl_snapshot_set_c(&c,0,&p)!=rolled && allocations==4);
+    table.s[0][NVMTL_STEX_BASE].h=(void *)0x330000;
+    table.dirty[0]=1; table.chg[0][NVMTL_STEX_BASE>>6]=1ull<<(NVMTL_STEX_BASE&63);
+    assert(nvmtl_snapshot_set_c(&c,0,&p)!=rolled && allocations==5);
+
+    // A stale cache record must miss even when the key matches its former contents.
+    sets[2].set=(void *)999; p.tbany=0;
+    table.s[0][NVMTL_STEX_BASE].h=(void *)0x21f000;
+    table.dirty[0]=1;
+    VkDescriptorSet retired=nvmtl_snapshot_set_c(&c,0,&p);
+    assert(retired!=rolled && (uintptr_t)retired!=999 && allocations==6);
+    // Recycling the same image-view handle invalidates both saved descriptor paths.
+    nvmtl_bl_destroy_view(VK_NULL_HANDLE, (VkImageView)table.s[0][NVMTL_NBUF].h, NULL);
+    VkDescriptorSet replaced=nvmtl_snapshot_set_c(&c,0,&p);
+    assert(replaced!=retired && allocations==7);
+    assert(nvmtl_snapshot_set_c(&c,0,&p)==replaced && allocations==7);
+
+    table.s[0][NVMTL_STEX_BASE].h=(void *)0x330000;
+    table.dirty[0]=1;
+    table.chg[0][NVMTL_STEX_BASE>>6] |= 1ull<<(NVMTL_STEX_BASE&63);
+    VkDescriptorSet alternate=nvmtl_snapshot_set_c(&c,0,&p);
+    assert(alternate!=replaced && allocations==8);
+    nvmtl_bl_destroy_view(VK_NULL_HANDLE, (VkImageView)0x21f000, NULL);
+    table.s[0][NVMTL_STEX_BASE].h=(void *)0x21f000;
+    table.dirty[0]=1;
+    assert(nvmtl_snapshot_set_c(&c,0,&p)!=replaced && allocations==9);
+    allocations=snapshots=copies=0;
+    puts("PASS: alternating compute textures reuse sets within one address page and respect type, storage and lifetime");
+}
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        setenv("NVMTL_DESC_BATCH", argv[1], 1);
+        unsigned expected = atoi(argv[2]);
+        assert(nvmtl_desc_batch(0, 1) == expected && nvmtl_desc_batch(32, 0) == expected);
+        return 0;
+    }
+    unsetenv("NVMTL_DESC_BATCH");
+    unsetenv("NVMTL_NO_DIRTYONLY");
+    assert(nvmtl_desc_batch(0, 0) == 32);
+    assert(nvmtl_desc_batch(0, 1) == 4 && nvmtl_desc_batch(4, 1) == 12);
+    assert(nvmtl_desc_batch(16, 1) == 16 && nvmtl_desc_batch(32, 1) == 32);
+    inline_buffer_reuse();
+    repeated_compute_bindings();
+    alternating_buffers();
+    texture_slots();
     // Bindless heap binding 0 belongs to set 2, not to the stage's buffer 0. Decoration order is arbitrary.
     uint32_t spv[]={0x07230203,0x00010500,0,10,0,
         (4u<<16)|71,7,33,0, (4u<<16)|71,8,33,640,
@@ -264,3 +448,6 @@ with tempfile.TemporaryDirectory() as d:
             cmd += ['-fobjc-arc', '-framework', 'Foundation']
         subprocess.run(cmd, check=True)
         subprocess.run([str(executable)], check=True)
+        if name == 'descriptors':
+            for value, expected in [('0', '1'), ('7', '7'), ('64', '32')]:
+                subprocess.run([str(executable), value, expected], check=True)

@@ -1,0 +1,389 @@
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -50,6 +50,8 @@
+       struct {
+          uint32_t base_group[3];
+          uint32_t group_count[3];
++         uint32_t reverse_y_count;
++         uint32_t stream_y_count;
+       } cs;
+    };
+
+@@ -239,6 +241,7 @@
+    bool gdq_hold;                /* a chainable barrier is being pushed: its pushes do not close the chain */
+    bool gdq_ampere_order;        /* only the first of the two NVMTL barriers has arrived */
+    uint8_t gdq_ampere_links;
++   bool gdq_sweep_forward; /* previous grid was a forward sweep */
+
+    /* The upload pool owns these immutable direct-dispatch roots until reset. */
+    struct {
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -152,6 +152,8 @@
+ nvk_cmd_bind_compute_shader(struct nvk_cmd_buffer *cmd,
+                             struct nvk_shader *shader)
+ {
++   if (cmd->state.cs.shader != shader)
++      cmd->state.cs.gdq_sweep_forward = false;
+    cmd->state.cs.shader = shader;
+ }
+
+@@ -517,6 +519,43 @@
+    NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_TEXTURE_DATA_CACHE, TRUE);
+    NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_SHADER_DATA_CACHE, TRUE);
+    NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_SHADER_CONSTANT_CACHE, TRUE);
++}
++
++/* Start each full-grid pass at the rows written last by the previous
++ * pass. Limit this to consecutive large direct grids on the same pipeline.
++ */
++static bool
++nvk_gdq_sweep_y(struct nvk_cmd_buffer *cmd, const uint32_t base[3],
++                const uint32_t count[3], uint32_t *stream_rows)
++{
++   struct nvk_compute_state *cs = &cmd->state.cs;
++   *stream_rows = 0;
++   if (!cs->shader || !cs->shader->cbuf_map.cbufs[0].sweep_y)
++      return false;
++
++   /* Two scalar fields below 512K invocations can fit in 4 MiB. */
++   if (base[0] || base[1] || base[2] || !count[0] || count[1] < 32 ||
++       count[2] != 1 ||
++       (uint64_t)count[0] * count[1] * nvk_compute_local_size(cmd) < 524288 ||
++       !nvk_gdq_ampere_direct(cmd, nvk_gdq_cfg())) {
++      cs->gdq_sweep_forward = false;
++      return false;
++   }
++
++   const struct nvk_root_descriptor_table *root =
++      (const struct nvk_root_descriptor_table *)cs->descriptors.root;
++   const bool reverse = cs->gdq_sweep_forward && cs->gdq_prev_qmd &&
++      cs->gdq_push_after_bar && !cs->gdq_ampere_order &&
++      cmd->push.start == cs->gdq_push_start &&
++      cmd->push.end == cs->gdq_push_after_bar &&
++      !memcmp(root->cs.group_count, count, sizeof(root->cs.group_count));
++   /* Stream the leading rows of a large auxiliary field. The last
++    * quarter will be read first if the next pass changes direction.
++    */
++   if (cs->shader->cbuf_map.cbufs[0].sweep_y == NVK_SWEEP_Y_AUX)
++      *stream_rows = count[1] * 3 / 4;
++   cs->gdq_sweep_forward = !reverse;
++   return reverse;
+ }
+
+ /* Launch a QMD: chained onto the previous dispatch's QMD when only a chainable barrier lies between them,
+@@ -684,11 +723,26 @@
+
+    uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
+    uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
++   uint32_t stream_rows;
++   const bool reverse = nvk_gdq_sweep_y(cmd, base_workgroup, global_size,
++                                        &stream_rows);
+    nvk_flush_compute_state(cmd, base_workgroup, global_size);
+
++   /* The immutable upload includes both sweep parameters. Keep
++    * the recording state neutral for indirect and generated dispatches.
++    */
++   struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
++   if (reverse)
++      nvk_descriptor_state_set_root(cmd, desc, cs.reverse_y_count, groupCountY);
++   if (stream_rows)
++      nvk_descriptor_state_set_root(cmd, desc, cs.stream_y_count, stream_rows);
+    uint64_t qmd_addr = 0;
+    VkResult result = nvk_cmd_flush_cs_qmd(cmd, &cmd->state, global_size,
+                                           &qmd_addr, NULL);
++   if (reverse)
++      nvk_descriptor_state_set_root(cmd, desc, cs.reverse_y_count, 0);
++   if (stream_rows)
++      nvk_descriptor_state_set_root(cmd, desc, cs.stream_y_count, 0);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->vk, result);
+       return;
+--- a/src/nouveau/vulkan/nvk_shader.h
++++ b/src/nouveau/vulkan/nvk_shader.h
+@@ -62,6 +62,12 @@
+    return stage;
+ }
+
++enum ENUM_PACKED nvk_sweep_mode {
++   NVK_SWEEP_NONE = 0,
++   NVK_SWEEP_Y,
++   NVK_SWEEP_Y_AUX,
++};
++
+ enum ENUM_PACKED nvk_cbuf_type {
+    NVK_CBUF_TYPE_INVALID = 0,
+    NVK_CBUF_TYPE_ROOT_DESC,
+@@ -77,7 +83,7 @@
+    enum nvk_cbuf_type type;
+    uint8_t desc_set;
+    uint8_t dynamic_idx;
+-   uint8_t _pad;
++   enum nvk_sweep_mode sweep_y; /* Root cbuf only. Serialized with the shader. */
+    uint32_t desc_offset;
+ };
+ PRAGMA_DIAGNOSTIC_POP
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -15,6 +15,7 @@
+ #include "clb097.h"
+ #include "clc397.h"
+ #include "clc597.h"
++#include "clc7c0.h"
+
+ struct lower_desc_cbuf {
+    struct nvk_cbuf key;
+@@ -55,6 +56,7 @@
+    const struct nv_device_info *dev_info;
+    const struct nvk_descriptor_set_layout *set_layouts[NVK_MAX_SETS];
+
++   nir_def *sweep_array;
+    bool use_bindless_cbuf;
+    bool use_bindless_cbuf_2;
+    bool use_edb_buffer_views;
+@@ -1155,6 +1157,111 @@
+    return true;
+ }
+
++/* Recognize simple buffer stencils before derefs become global addresses.
++ * Require several independent taps on one read-only array and a single
++ * write-only output. Skip unknown operations, atomics and synchronization.
++ */
++static nir_def *
++nvk_find_sweep_array(nir_shader *nir, nir_intrinsic_instr **aux)
++{
++   *aux = NULL;
++   if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.num_ssbos < 2 ||
++       nir->info.workgroup_size[0] < 32 || nir->info.workgroup_size[2] != 1 ||
++       nir->info.shared_size)
++      return NULL;
++
++   nir_def *array = NULL;
++   nir_intrinsic_instr *other = NULL;
++   unsigned taps = 0, others = 0, stores = 0, ids = 0;
++   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call)
++            return NULL;
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++         switch (in->intrinsic) {
++         case nir_intrinsic_load_workgroup_id:
++            ids++;
++            break;
++         case nir_intrinsic_load_deref:
++         case nir_intrinsic_store_deref: {
++            nir_deref_instr *d = nir_src_as_deref(in->src[0]);
++            const unsigned access = nir_intrinsic_access(in);
++            if (access & (ACCESS_VOLATILE | ACCESS_COHERENT))
++               return NULL;
++            if (in->intrinsic == nir_intrinsic_store_deref) {
++               if (in->src[1].ssa->num_components != 1 ||
++                   in->src[1].ssa->bit_size != 32 ||
++                   !nir_deref_mode_is(d, nir_var_mem_ssbo) ||
++                   !(access & ACCESS_NON_READABLE))
++                  return NULL;
++               stores++;
++            } else if (nir_deref_mode_is(d, nir_var_mem_ssbo)) {
++               if (in->def.num_components != 1 || in->def.bit_size != 32 ||
++                   !(access & ACCESS_CAN_REORDER) ||
++                   !(access & ACCESS_NON_WRITEABLE) ||
++                   d->deref_type != nir_deref_type_array)
++                  return NULL;
++               if (!array)
++                  array = d->parent.ssa;
++               if (array == d->parent.ssa) {
++                  taps++;
++               } else {
++                  other = in;
++                  others++;
++               }
++            }
++            break;
++         }
++         case nir_intrinsic_load_local_invocation_id:
++         case nir_intrinsic_load_base_workgroup_id:
++         case nir_intrinsic_load_num_workgroups:
++         case nir_intrinsic_load_push_constant:
++         case nir_intrinsic_load_vulkan_descriptor:
++         case nir_intrinsic_vulkan_resource_index:
++            break;
++         default:
++            return NULL;
++         }
++      }
++   }
++   if (ids != 1 || taps < 3 || stores != 1)
++      return NULL;
++   if (others == 1 && !(nir_intrinsic_access(other) & ACCESS_NON_TEMPORAL))
++      *aux = other;
++   return array;
++}
++
++/* Run after the workgroup remap so this ID is the physical launch row
++ * in both directions. The predicate is uniform within a workgroup. Keep
++ * the original address and access flags on both paths, adding only a
++ * cache hint to the early rows. A zero limit retains normal loads.
++ */
++static void
++nvk_stream_sweep_aux(nir_intrinsic_instr *aux,
++                     const struct lower_descriptors_ctx *ctx)
++{
++   nir_builder build = nir_builder_at(nir_before_instr(&aux->instr));
++   nir_builder *b = &build;
++   nir_def *limit = load_root_table(b, 1, 32, cs.stream_y_count, ctx);
++   nir_def *row = nir_channel(b, nir_load_workgroup_id(b), 1);
++   nir_if *branch = nir_push_if(b, nir_ult(b, row, limit));
++   nir_intrinsic_instr *stream =
++      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &aux->instr));
++   nir_intrinsic_set_access(stream, nir_intrinsic_access(aux) |
++                                    ACCESS_NON_TEMPORAL);
++   nir_builder_instr_insert(b, &stream->instr);
++   nir_push_else(b, branch);
++   nir_intrinsic_instr *normal =
++      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &aux->instr));
++   nir_builder_instr_insert(b, &normal->instr);
++   nir_pop_if(b, branch);
++   nir_def_replace(&aux->def, nir_if_phi(b, &stream->def, &normal->def));
++   nir_progress(true, b->impl, nir_metadata_none);
++}
++
+ static bool
+ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+                  const struct lower_descriptors_ctx *ctx)
+@@ -1180,6 +1287,43 @@
+          return lower_sysval_to_root_table(b, intrin, draw.mesh.group_count, ctx);
+
+       return lower_sysval_to_root_table(b, intrin, cs.group_count, ctx);
++
++   case nir_intrinsic_load_deref: {
++      if (ctx->sweep_array == NULL)
++         return false;
++
++      /* Neighbor reads reuse cache lines within the current strip. Let
++       * NAK evict those lines first to retain rows of the new output.
++       * Handle a single auxiliary read separately after remapping IDs.
++       */
++      nir_deref_instr *d = nir_src_as_deref(intrin->src[0]);
++      if (d->deref_type != nir_deref_type_array ||
++          d->parent.ssa != ctx->sweep_array)
++         return false;
++
++      nir_intrinsic_set_access(intrin, nir_intrinsic_access(intrin) |
++                                       ACCESS_NON_TEMPORAL);
++      return true;
++   }
++
++   case nir_intrinsic_load_workgroup_id: {
++      if (ctx->sweep_array == NULL)
++         return false;
++
++      /* The raw ID is relative to the base. Permute whole groups only,
++       * before the existing base and local-invocation arithmetic.
++       */
++      b->cursor = nir_after_instr(&intrin->instr);
++      nir_def *id = &intrin->def;
++      nir_def *count = load_root_table(b, 1, 32, cs.reverse_y_count, ctx);
++      nir_def *y = nir_channel(b, id, 1);
++      nir_def *rev = nir_isub(b, nir_iadd_imm(b, count, -1), y);
++      y = nir_bcsel(b, nir_ine_imm(b, count, 0), rev, y);
++      nir_def *mapped = nir_vec3(b, nir_channel(b, id, 0), y,
++                                 nir_channel(b, id, 2));
++      nir_def_rewrite_uses_after(id, mapped);
++      return true;
++   }
+
+    case nir_intrinsic_load_base_workgroup_id:
+       if (stage == MESA_SHADER_COMPUTE)
+@@ -1627,10 +1771,13 @@
+     *     slightly less efficient but variable- pointers-correct versions.
+     */
+
++   nir_intrinsic_instr *sweep_aux = NULL;
+    bool pass_lower_ubo = false;
+    if (cbuf_map_out != NULL) {
+       ctx.cbuf_map = cbuf_map_out;
+       build_cbuf_map(nir, &ctx);
++      if (pdev->info.cls_compute == AMPERE_COMPUTE_B && !ctx.indirect_bind)
++         ctx.sweep_array = nvk_find_sweep_array(nir, &sweep_aux);
+
+       pass_lower_ubo =
+          nir_shader_intrinsics_pass(nir, lower_load_ubo_intrin,
+@@ -1642,9 +1789,17 @@
+       nir_shader_instructions_pass(nir, try_lower_descriptors_instr,
+                                    nir_metadata_control_flow,
+                                    (void *)&ctx);
++   if (sweep_aux)
++      nvk_stream_sweep_aux(sweep_aux, &ctx);
+    bool pass_lower_ssbo =
+       nir_shader_instructions_pass(nir, lower_ssbo_descriptor_instr,
+                                    nir_metadata_none,
+                                    (void *)&ctx);
++   /* Set the flag after all cbuf hash lookups. Slot zero is always
++    * the root descriptor when build_cbuf_map ran.
++    */
++   if (ctx.sweep_array != NULL)
++      cbuf_map_out->cbufs[0].sweep_y =
++         sweep_aux ? NVK_SWEEP_Y_AUX : NVK_SWEEP_Y;
+    return pass_lower_ubo || pass_lower_descriptors || pass_lower_ssbo;
+ }
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2670,6 +2670,31 @@
+    }
+ }
+
++/* A uniform choice of cache policy must not serialize an independent
++ * load behind the stencil arithmetic. Only fold two scalar reads of the
++ * same address differing in ACCESS_NON_TEMPORAL. The existing predload
++ * checks also exclude volatile, coherent and misaligned loads.
++ */
++static bool
++nak_cg_cache_hint_pair(nir_block *tb, nir_block *eb)
++{
++   unsigned loads = 0;
++   if (!exec_list_is_singular(&tb->instr_list) ||
++       !exec_list_is_singular(&eb->instr_list) ||
++       nak_cg_predload_side(tb, &loads) != 1 ||
++       nak_cg_predload_side(eb, &loads) != 1 || loads != 2)
++      return false;
++
++   nir_intrinsic_instr *t = nir_instr_as_intrinsic(nir_block_first_instr(tb));
++   nir_intrinsic_instr *e = nir_instr_as_intrinsic(nir_block_first_instr(eb));
++   return t->intrinsic == e->intrinsic && t->src[0].ssa == e->src[0].ssa &&
++          t->def.num_components == 1 && e->def.num_components == 1 &&
++          t->def.bit_size == 32 && e->def.bit_size == 32 &&
++          (!nir_intrinsic_has_base(t) ||
++           nir_intrinsic_base(t) == nir_intrinsic_base(e)) &&
++          (nir_intrinsic_access(t) ^ nir_intrinsic_access(e)) == ACCESS_NON_TEMPORAL;
++}
++
+ /* speed267: a divergent if costs bclear + bssy + bsync + a branch, every trip of a loop, and it keeps the loop
+  * out of nak_cg_punroll (which only takes straight-line bodies). GB7 particle's inner loop is
+  * `if (j != i) { load p[j]; if (0 < d2 < r2) { f += m*rsq(d2)*d; } }` for 64 trips per thread: one load in flight,
+@@ -2686,11 +2711,22 @@
+       bool p = false;
+       nir_foreach_block(block, impl) {
+          nir_if *nif = nir_block_get_following_if(block);
+-         if (nif == NULL || !nir_src_is_divergent(&nif->condition))
++         if (nif == NULL)
+             continue;
+          nir_block *tb = nir_if_first_then_block(nif), *eb = nir_if_first_else_block(nif);
+          if (tb != nir_if_last_then_block(nif) || eb != nir_if_last_else_block(nif))
+             continue;
++         if (!nir_src_is_divergent(&nif->condition)) {
++            if (!nak_cg_cache_hint_pair(tb, eb))
++               continue;
++            nir_builder b = nir_builder_at(nir_after_block(block));
++            nir_def *pred = nif->condition.ssa;
++            nir_def *neg = nir_inot(&b, pred);
++            nak_cg_predload_hoist(nir, tb, block, pred);
++            nak_cg_predload_hoist(nir, eb, block, neg);
++            p = true;
++            continue;
++         }
+          const bool t_empty = exec_list_is_empty(&tb->instr_list);
+          const bool e_empty = exec_list_is_empty(&eb->instr_list);
+          if (t_empty == e_empty)

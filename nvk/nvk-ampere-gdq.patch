@@ -1,0 +1,331 @@
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -23,6 +23,7 @@
+
+ #include "clb097.h"
+ #include "clb197.h"
++#include "clc7c0.h"
+ #include "clcb97.h"
+ #include "nv_push_cl906f.h"
+ #include "nv_push_cla16f.h"
+@@ -949,7 +950,37 @@
+    *membar = host ? 1 : 3;
+    return bits;
+ }
++
++/* NVMTL serial compute emits an order barrier for a possible transfer,
++ * then a compute dependency if the next command is another dispatch.
++ * Keep both in the push buffer until a direct successor can consume the
++ * whole pair. Never cross intervening methods or resource transitions.
++ */
++static bool
++nvk_gdq_ampere_barrier(const VkDependencyInfo *dep, bool order)
++{
++   if (dep->pNext || dep->dependencyFlags || dep->memoryBarrierCount != 1 ||
++       dep->bufferMemoryBarrierCount || dep->imageMemoryBarrierCount)
++      return false;
++
++   const VkMemoryBarrier2 *m = dep->pMemoryBarriers;
++   if (m->pNext || m->srcAccessMask != VK_ACCESS_2_SHADER_WRITE_BIT)
++      return false;
+
++   if (order) {
++      return m->srcStageMask == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) &&
++             m->dstStageMask == VK_PIPELINE_STAGE_2_TRANSFER_BIT &&
++             m->dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT;
++   }
++
++   return m->srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
++          m->dstStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
++          m->dstAccessMask == (VK_ACCESS_2_SHADER_READ_BIT |
++                               VK_ACCESS_2_SHADER_WRITE_BIT |
++                               VK_ACCESS_2_UNIFORM_READ_BIT);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                         const VkDependencyInfo *pDependencyInfo)
+@@ -965,11 +996,21 @@
+     */
+    bool gdq_ok;
+    const uint32_t gdq_waits = nvk_gdq_dep_waits(pDependencyInfo, &gdq_ok);
+-   const bool gdq_chainable = gdq_ok &&
+-                              cs->gdq_prev_qmd != NULL &&
+-                              cmd->push.start == cs->gdq_push_start &&
+-                              cmd->push.end == cs->gdq_push_after_disp &&
+-                              (gdq_waits & ~cs->gdq_chain_fence) == 0;
++   const bool after_dispatch = cmd->push.end == cs->gdq_push_after_disp;
++   bool gdq_chainable = gdq_ok && cs->gdq_prev_qmd != NULL &&
++                        cmd->push.start == cs->gdq_push_start &&
++                        (gdq_waits & ~cs->gdq_chain_fence) == 0;
++   bool order = false;
++   if (gdq_chainable &&
++       nvk_device_physical(nvk_cmd_buffer_device(cmd))->info.cls_compute == AMPERE_COMPUTE_B) {
++      order = after_dispatch && !cs->gdq_push_after_bar;
++      const bool after_order = cs->gdq_ampere_order && cs->gdq_push_after_bar &&
++                               cmd->push.end == cs->gdq_push_after_bar;
++      gdq_chainable = (order || after_order) &&
++                      nvk_gdq_ampere_barrier(pDependencyInfo, order);
++   } else {
++      gdq_chainable &= after_dispatch;
++   }
+
+    /* a chainable barrier inside an open chain is pushed without closing it: the next dispatch erases it again */
+    cs->gdq_hold = gdq_chainable;
+@@ -982,6 +1023,8 @@
+    if (gdq_chainable && cmd->push.start == cs->gdq_push_start)
+       cs->gdq_push_after_bar = cmd->push.end;
+
++   cs->gdq_ampere_order = order && cs->gdq_push_after_bar != NULL;
++
+    /* k6: what a dispatch chained across this barrier must invalidate */
+    cs->gdq_bar_qmd_inv = nvk_gdq_dep_qmd_inv(pDependencyInfo, gdq_waits, &cs->gdq_bar_membar);
+
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -237,6 +237,16 @@
+     * is not part of the chain, so every command after the chain still sees the barrier it was recorded behind */
+    bool gdq_chain_open;
+    bool gdq_hold;                /* a chainable barrier is being pushed: its pushes do not close the chain */
++   bool gdq_ampere_order;        /* only the first of the two NVMTL barriers has arrived */
++   uint8_t gdq_ampere_links;
++
++   /* The upload pool owns these immutable direct-dispatch roots until reset. */
++   struct {
++      const void *map;
++      uint64_t addr;
++      uint64_t tag;
++   } gdq_roots[2];
++
+    uint32_t gdq_saved_bar_dw;
+    uint32_t gdq_saved_bar[64];
+    /* the last barrier's waits (enum nvk_barrier src bits) and the push span right after it */
+@@ -301,6 +311,7 @@
+       struct nvk_graphics_state gfx;
+       struct nvk_compute_state cs;
+       VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
++      bool conditional_rendering;
+       struct nvk_video_state video;
+    } state;
+
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -15,8 +15,10 @@
+ #include "cla1c0.h"
+ #include "clc0c0.h"
+ #include "clc5c0.h"
++#include "clc7c0qmd.h"
+ #include "clcbc0.h"
+ #include "clcdc0.h"
++#include "drf.h"
+ #include "nv_push_cl90c0.h"
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cla0c0.h"
+@@ -181,7 +183,41 @@
+       nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+ }
+
++static bool
++nvk_gdq_ampere_direct(const struct nvk_cmd_buffer *cmd,
++                      const struct nvk_gdq_cfg *gdq)
++{
++   return gdq->dq && !gdq->res && gdq->pcas == 3 &&
++          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++          !cmd->state.cs.active_compute_invocations_query &&
++          !cmd->state.inherited_pipeline_statistics &&
++          !cmd->state.conditional_rendering;
++}
++
++/* Reusing the GPU address keeps a repeated root hot across dependent
++ * launches. Compare the entire table, including dynamic offsets, grid
++ * dimensions and push constants. Each dispatch still needs its own QMD.
++ */
++static bool
++nvk_gdq_find_root(const struct nvk_compute_state *cs, uint64_t *tag,
++                  uint64_t *addr)
++{
++   const struct nvk_root_descriptor_table *root =
++      (const void *)cs->descriptors.root;
++
++   /* Reject changing bindings before touching either previous upload. */
++   *tag = root->sets[0].base_addr ^ root->dynamic_buffers[0][0];
++   for (unsigned i = 0; i < ARRAY_SIZE(cs->gdq_roots); i++) {
++      if (cs->gdq_roots[i].tag == *tag && cs->gdq_roots[i].map &&
++          !memcmp(cs->gdq_roots[i].map, root, sizeof(*root))) {
++         *addr = cs->gdq_roots[i].addr;
++         return true;
++      }
++   }
++   return false;
++}
++
+ static VkResult
+ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+                    const struct nvk_shader *shader,
+                    const struct nvk_descriptor_state *desc,
+@@ -203,16 +239,36 @@
+     */
+    assert(root_size % min_cbuf_alignment == 0);
+
+-   void *root_desc_map;
++   /* Indirect and generated commands need a private root for GPU patches.
++    * Custom roots have a different layout and lifetime.
++    */
+    uint64_t root_desc_addr;
+-   result = nvk_cmd_buffer_upload_alloc(cmd, root_size, min_cbuf_alignment,
+-                                        &root_desc_addr, &root_desc_map);
+-   if (unlikely(result != VK_SUCCESS))
+-      return result;
+-
+-   memcpy(root_desc_map, root, root_size);
++   const bool reusable =
++      pdev->info.cls_compute == AMPERE_COMPUTE_B && shader &&
++      desc == &cmd->state.cs.descriptors && root_desc_addr_out == NULL &&
++      root_size == sizeof(desc->root) && root == desc->root &&
++      global_size[0] && global_size[1] && global_size[2] &&
++      nvk_gdq_ampere_direct(cmd, nvk_gdq_cfg());
++   struct nvk_compute_state *cs = &cmd->state.cs;
++   uint64_t tag;
++   if (!reusable || !nvk_gdq_find_root(cs, &tag, &root_desc_addr)) {
++      void *root_desc_map;
++      result = nvk_cmd_buffer_upload_alloc(cmd, root_size, min_cbuf_alignment,
++                                           &root_desc_addr, &root_desc_map);
++      if (unlikely(result != VK_SUCCESS))
++         return result;
++
++      memcpy(root_desc_map, root, root_size);
++      if (reusable) {
++         cs->gdq_roots[1] = cs->gdq_roots[0];
++         cs->gdq_roots[0].map = root_desc_map;
++         cs->gdq_roots[0].addr = root_desc_addr;
++         cs->gdq_roots[0].tag = tag;
++      }
++   }
+
+    uint64_t qmd_addr = 0;
++   cmd->state.cs.gdq_qmd_map = NULL;
+    if (shader != NULL) {
+       struct nak_qmd_info qmd_info = {
+          .addr = shader->hdr_addr,
+@@ -266,7 +322,12 @@
+          return result;
+
+       memcpy(qmd_map, qmd, qmd_size_B);
+-      cmd->state.cs.gdq_qmd_map = qmd_map;   /* NVMTL_GDQ: a later dispatch may chain onto this QMD */
++      /* On Ampere exclude internal/CUDA roots and empty grids. An empty
++       * predecessor cannot be relied upon to schedule its successor.
++       */
++      if (pdev->info.cls_compute != AMPERE_COMPUTE_B ||
++          (desc && global_size[0] && global_size[1] && global_size[2]))
++         cmd->state.cs.gdq_qmd_map = qmd_map;
+       /*: this lookup ran on EVERY dispatch — nvmtl_cfg_getenv re-scans the conf (88 of ~1,000 encode samples,
+        * dispbench arm B, all in _platform_strstr). Read once per process, like every other knob here. */
+       static int dump_qmd = -1;
+@@ -423,6 +484,24 @@
+       const uint32_t bit = (v >> (b - lo)) & 1;
+       qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32));
+    }
++}
++
++/* C7C0 uses QMD 3.0. Its dependency fields are unrelated to the
++ * Blackwell layout. Use NAK for INVALIDATE_COPY_SCHEDULE and only set
++ * additional invalidate bits, preserving the compiler's other choices.
++ */
++static void
++nvk_gdq_ampere_link(const struct nv_device_info *info, uint32_t *prev,
++                    uint32_t *next, uint64_t addr)
++{
++   nak_set_dependent_qmd(info, prev, nak_qmd_size_B(info), addr, true);
++   NVDEF_MW_SET(prev, NVC7C0, QMDV03_00, DEPENDENT_QMD0_PREFETCH, TRUE);
++   NVDEF_MW_SET(prev, NVC7C0, QMDV03_00, CWD_MEMBAR_TYPE, L1_MEMBAR);
++   NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_TEXTURE_HEADER_CACHE, TRUE);
++   NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_TEXTURE_SAMPLER_CACHE, TRUE);
++   NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_TEXTURE_DATA_CACHE, TRUE);
++   NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_SHADER_DATA_CACHE, TRUE);
++   NVDEF_MW_SET(next, NVC7C0, QMDV03_00, INVALIDATE_SHADER_CONSTANT_CACHE, TRUE);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -469,6 +548,12 @@
+    const struct nvk_gdq_cfg *gdq = nvk_gdq_cfg();
+    struct nvk_compute_state *cs = &cmd->state.cs;
+    uint32_t *qmd_map = cs->gdq_qmd_map;
++   const struct nv_device_info *info = &nvk_device_physical(nvk_cmd_buffer_device(cmd))->info;
++   const bool ampere = info->cls_compute == AMPERE_COMPUTE_B;
++   const bool ampere_ok = ampere && qmd_map && nvk_gdq_ampere_direct(cmd, gdq) &&
++      !(qmd_addr & 255) && !(qmd_addr >> 40) &&
++      NVVAL_MW_GET(qmd_map, NVC7C0, QMDV03_00, QMD_MAJOR_VERSION) == 3 &&
++      NVVAL_MW_GET(qmd_map, NVC7C0, QMDV03_00, QMD_VERSION) == 0;
+    nvk_gdq_stat(NVK_GDQ_STAT_DISPATCH);
+    /* NVMTL_GDQ dependent-QMD chain: nothing was pushed since [previous dispatch][chainable barrier], so erase the
+     * barrier's methods and let the previous QMD launch this one when it completes.  The QMDs sit in this command
+@@ -482,6 +567,7 @@
+    const bool gdq_cap = gdq->res && cs->gdq_res_n >= gdq->rescap;
+    if (gdq->dq && cs->gdq_prev_qmd != NULL && qmd_map != NULL &&
+        cs->gdq_push_after_bar != NULL && !gdq_cap &&
++       (!ampere || (ampere_ok && !cs->gdq_ampere_order)) &&
+        cmd->push.start == cs->gdq_push_start &&
+        cmd->push.end == cs->gdq_push_after_bar &&
+        (bar_saved || cs->gdq_saved_bar_dw + bar_dw <= ARRAY_SIZE(cs->gdq_saved_bar))) {
+@@ -496,6 +582,18 @@
+       cmd->push.last_hdr_dw = cs->gdq_last_hdr_dw;
+
+       uint32_t *prev = cs->gdq_prev_qmd;
++      if (ampere) {
++         nvk_gdq_ampere_link(info, prev, qmd_map, qmd_addr);
++         nvk_gdq_stat(NVK_GDQ_STAT_CHAINED);
++         /* Up to 64 launches including the head. Replay both barriers
++          * at the next push before starting a fresh chain.
++          */
++         cs->gdq_prev_qmd = ++cs->gdq_ampere_links < 63 ? qmd_map : NULL;
++         cs->gdq_push_after_bar = NULL;
++         cs->gdq_fence_end = NULL;
++         return;
++      }
++
+       nvk_gdq_qmd_set(prev, 384, 415, qmd_addr >> 8);   /* DEPENDENT_QMD0_POINTER */
+       /* k7 NVMTL_GDQ_RES: this QMD waits RESIDENT (DEPENDENCE_COUNTER 1) and prev's completion DECREMENTs it.  Its
+        * INVALIDATE_COPY_SCHEDULE goes where the head's PCAS was and the head's 3 dwords move after it (push memory up
+@@ -581,9 +679,10 @@
+       __push_immd(p, SUBC_NVC6C0, NVC6C0_SEND_SIGNALING_PCAS2_B, gdq->pcas);
+    }
+
+-   /* NVMTL_GDQ: this dispatch heads a possible chain (QMD v5 layout only) */
+-   cs->gdq_prev_qmd = (gdq->dq &&
+-                       nvk_cmd_buffer_compute_cls(cmd) >= BLACKWELL_COMPUTE_A) ? qmd_map : NULL;
++   cs->gdq_ampere_links = 0;
++   cs->gdq_ampere_order = false;
++   cs->gdq_prev_qmd = gdq->dq && (ampere_ok || info->cls_compute >= BLACKWELL_COMPUTE_A)
++                      ? qmd_map : NULL;
+    cs->gdq_push_start = cmd->push.start;
+    cs->gdq_push_after_disp = cmd->push.end;
+    cs->gdq_last_hdr = cmd->push.last_hdr;
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -6111,6 +6111,7 @@
+    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
++   cmd->state.conditional_rendering = true;
+    if (pdev->info.cls_eng3d >= TURING_A) {
+       nvk_cmd_begin_cond_render_mme(cmd, pConditionalRenderingBegin);
+    } else {
+@@ -6122,6 +6123,7 @@
+ nvk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   cmd->state.conditional_rendering = false;
+
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+    if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV9097) {
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -218,5 +218,7 @@
+                        struct nvk_meta_save_compute *save)
+ {
+    assert(cmd->state.cs.descriptors.flush_root == NULL);
++   /* The meta dispatch must see any deferred barrier before cs is swapped. */
++   nvk_cmd_gdq_close_chain(cmd);
+    save->state = cmd->state.cs;
+    nvk_cmd_invalidate_compute_state(cmd);

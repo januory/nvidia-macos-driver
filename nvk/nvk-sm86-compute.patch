@@ -1,0 +1,211 @@
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2834,8 +2834,171 @@
+ nak_nir_split_wide_global_loads(nir_shader *nir)
+ {
+    return nir_shader_intrinsics_pass(nir, split_wide_global_load, nir_metadata_control_flow, NULL);
++}
++
++/* A short indexed scalar array can otherwise put a scratch load in the
++ * innermost loop. Bound the whole promotion to four words per thread.
++ * In particular, leave traversal stacks and arrays of vectors alone. */
++static bool
++nak_sm86_lower_small_arrays(nir_shader *nir)
++{
++   struct set *vars = NULL;
++   unsigned words = 0;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_function_temp_variable(var, impl) {
++         if (!glsl_type_is_array(var->type))
++            continue;
++         const unsigned len = glsl_get_length(var->type);
++         const struct glsl_type *elem = glsl_get_array_element(var->type);
++         if (len < 2 || len > 4 || !glsl_type_is_scalar(elem) ||
++             !glsl_type_is_integer_32(elem))
++            continue;
++
++         words += len;
++         if (words > 4) {
++            _mesa_set_destroy(vars, NULL);
++            return false;
++         }
++         if (!vars) {
++            vars = _mesa_pointer_set_create(NULL);
++            if (!vars)
++               return false;
++         }
++         _mesa_set_add(vars, var);
++      }
++   }
++
++   if (!vars)
++      return false;
++   bool progress = nir_lower_indirect_var_derefs_to_if_else_trees(nir, vars);
++   _mesa_set_destroy(vars, NULL);
++   return progress;
+ }
+
++/* Both arms write one word to the same thread-private slot. Select the
++ * value before the branch so peephole_select can fold the remaining phis. */
++static nir_intrinsic_instr *
++nak_single_scratch_store(nir_block *block)
++{
++   nir_instr *instr = nir_block_first_instr(block);
++   if (!instr || instr != nir_block_last_instr(block) ||
++       instr->type != nir_instr_type_intrinsic)
++      return NULL;
++
++   nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
++   if (st->intrinsic != nir_intrinsic_store_scratch ||
++       st->num_components != 1 || st->src[0].ssa->bit_size != 32 ||
++       nir_intrinsic_write_mask(st) != 1)
++      return NULL;
++   return st;
++}
++
++static bool
++nak_sm86_select_scratch_stores(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      bool changed = false;
++      nir_foreach_block(block, impl) {
++         nir_if *nif = nir_block_get_following_if(block);
++         if (!nif || nir_if_first_then_block(nif) != nir_if_last_then_block(nif) ||
++             nir_if_first_else_block(nif) != nir_if_last_else_block(nif))
++            continue;
++         nir_intrinsic_instr *t = nak_single_scratch_store(nir_if_first_then_block(nif));
++         nir_intrinsic_instr *e = nak_single_scratch_store(nir_if_first_else_block(nif));
++         if (!t || !e || t->src[1].ssa != e->src[1].ssa ||
++             nir_intrinsic_align_mul(t) != nir_intrinsic_align_mul(e) ||
++             nir_intrinsic_align_offset(t) != nir_intrinsic_align_offset(e))
++            continue;
++
++         nir_builder b = nir_builder_at(nir_after_block(block));
++         nir_def *value = nir_bcsel(&b, nif->condition.ssa, t->src[0].ssa, e->src[0].ssa);
++         nir_src_rewrite(&t->src[0], value);
++         nir_instr_move(nir_after_block(block), &t->instr);
++         nir_instr_remove(&e->instr);
++         changed = true;
++      }
++      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
++
++/* A pointwise transform loads and stores the same pixel offset in two
++ * streams. When the pixel indexes a table repeatedly, evict both streams
++ * first so the table can stay hot. Match the final NV address split and
++ * use only cache hints, preserving predicates, widths and ordering. */
++static void
++nak_sm86_stream_pixel_pair(nir_block *block)
++{
++   nir_intrinsic_instr *pixel = NULL, *store = NULL;
++   nir_def *table = NULL;
++   unsigned reads = 0;
++
++   /* Follow ALU uses of the input word, as in nak_cg_ldsink_block.
++    * Unrelated loads from one large buffer are not a table lookup. */
++   nir_foreach_instr(instr, block) {
++      instr->pass_flags = 0;
++      if (pixel && instr->type == nir_instr_type_alu) {
++         struct nak_cg_ld_state st = { block, false };
++         nir_foreach_src(instr, nak_cg_ld_src_cb, &st);
++         instr->pass_flags = st.hit;
++      }
++      if (instr->type != nir_instr_type_intrinsic)
++         continue;
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic == nir_intrinsic_store_global_nv) {
++         if (store || nir_intrinsic_access(intr) != ACCESS_NON_READABLE ||
++             intr->src[0].ssa->bit_size != 32 || intr->src[0].ssa->num_components != 1 ||
++             nir_src_is_divergent(&intr->src[2]))
++            return;
++         store = intr;
++         continue;
++      }
++      if (intr->intrinsic != nir_intrinsic_load_global_nv ||
++          !nir_src_is_divergent(&intr->src[0]))
++         continue;
++      if (store ||
++          nir_intrinsic_access(intr) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
++          intr->def.bit_size != 32 || intr->def.num_components != 1 ||
++          nir_src_is_divergent(&intr->src[1]))
++         return;
++
++      if (!pixel) {
++         nir_alu_instr *addr = nir_def_as_alu_or_null(intr->src[0].ssa);
++         if (!addr || addr->op != nir_op_ishl ||
++             !nir_src_is_const(addr->src[1].src) ||
++             nir_alu_src_as_uint(addr->src[1]) != 2)
++            return;
++         pixel = intr;
++         instr->pass_flags = 1;
++      } else {
++         nir_instr *addr = nir_def_instr(intr->src[0].ssa);
++         if (addr->block != block || !addr->pass_flags ||
++             (table && table != intr->src[1].ssa))
++            return;
++         table = intr->src[1].ssa;
++         reads++;
++      }
++   }
++
++   /* Reserve the hint for gather-heavy blocks with distinct bases. */
++   if (!store || !pixel || reads < 8 ||
++       pixel->src[0].ssa != store->src[1].ssa ||
++       nir_intrinsic_base(pixel) != nir_intrinsic_base(store) ||
++       pixel->src[1].ssa == store->src[2].ssa ||
++       table == pixel->src[1].ssa || table == store->src[2].ssa)
++      return;
++
++   for (nir_cf_node *p = block->cf_node.parent; p; p = p->parent) {
++      if (p->type == nir_cf_node_loop)
++         return;
++   }
++
++   nir_intrinsic_set_access(pixel, nir_intrinsic_access(pixel) | ACCESS_NON_TEMPORAL);
++   nir_intrinsic_set_access(store, nir_intrinsic_access(store) | ACCESS_NON_TEMPORAL);
++}
++
+ void
+ nak_postprocess_nir(nir_shader *nir,
+                     const struct nak_compiler *nak,
+@@ -2906,6 +3069,11 @@
+       OPT(nir, nak_nir_lower_kepler_shared_atomics);
+    }
+
++   const bool sm86_compute = nak->sm == 86 && nir->info.stage == MESA_SHADER_COMPUTE;
++   if (sm86_compute && nir_shader_has_local_variables(nir) &&
++       !getenv("NVMTL_NO_SMALL_ARRAYS") && OPT(nir, nak_sm86_lower_small_arrays))
++      nak_optimize_nir(nir, nak);
++
+    /* Small per-thread arrays (up to 16 elements by default, NAK_B83_ARRAYS=8|16|32 to change, NVMTL_NO_SMALL_ARRAYS
+     * to turn off) are lowered to if-else trees so they live in registers rather than local memory. */
+    if (nak->sm == 120 && nir->info.stage == MESA_SHADER_COMPUTE) {
+@@ -2929,6 +3097,10 @@
+       nak_optimize_nir(nir, nak);
+    }
+
++   if (sm86_compute && nir->scratch_size && nak_cg_peep_enabled() &&
++       OPT(nir, nak_sm86_select_scratch_stores))
++      nak_optimize_nir(nir, nak);
++
+    OPT(nir, nir_opt_shrink_vectors, true);
+
+    nir_load_store_vectorize_options vectorize_opts = {};
+@@ -3175,6 +3347,13 @@
+
+    /* Call divergence analysis regardless of sm version. */
+    nir_divergence_analysis(nir);
++
++   if (sm86_compute && nir->info.num_ssbos >= 3 && !getenv("NVMTL_NO_PIXEL_STREAM")) {
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl)
++            nak_sm86_stream_pixel_pair(block);
++      }
++   }
+
+    if (nak->sm >= 70) {
+       if (nak_should_print_nir()) {

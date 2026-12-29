@@ -936,7 +936,9 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
-        .and_then(|v| align_guard::guard(&v, flags & 1 != 0));
+        // Bit 3 requests a draw-guarded vertex module. Set the safe bit as
+        // well so older translators simply produce the ordinary safe module.
+        .and_then(|v| align_guard::guard_impl(&v, flags & 1 != 0, flags & 8 != 0));
     match r {
         Ok((v, rep)) => {
             if !info.is_null() { *info = rep.mask; *info.add(1) = rep.req; *info.add(2) = rep.untraceable as u32; *info.add(3) = rep.accesses; }

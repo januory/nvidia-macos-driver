@@ -3410,6 +3410,9 @@ static int nvmtl_dirty_only_on(void)
 }
 typedef struct { void *mem; uint64_t lo, hi; uint8_t w, src, skip; } hz_ent;   // nvmtl_hazard.h: one access; mem NULL = any memory
 typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
+                 // Last fixed-stride vertex inputs recorded in this command buffer.
+                 VkBuffer vertex_buffers[NVMTL_NVIN];
+                 VkDeviceSize vertex_offsets[NVMTL_NVIN];
                  uint32_t texture_end[2]; // one past the highest sampled texture ever bound in each set
                  uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2]; uint64_t lastw[2][4];
                  uint64_t chg[2][NVMTL_BIND_WORDS]; uint64_t texgen[2]; const void *emb_fn[2]; uint64_t emb_gen[2]; uint32_t emb_n[2];
@@ -5689,7 +5692,51 @@ static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t fl
     if (info && !nvmtl_align_guard_on()) memset(info, 0, 4 * sizeof *info);
     NSData *result = nvmtl_safe_physical_shader(out, n); xlate_free(out, n); return result;
 }
-static NSData *nvmtl_address_shader(const void *data, size_t len) {
+// The second vertex pipeline can also keep bounded vec4 loads intact.
+// Its entry point carries this contract through NVK's stage cache. The
+// ordinary pipeline always uses "main", including on older translators.
+#define NVMTL_VERTEX_SSBO16 "nvmtl16"
+static uint32_t nvmtl_vertex_ssbo16(uint32_t *w, size_t words)
+{
+    _Static_assert(sizeof NVMTL_VERTEX_SSBO16 == 8, "entry point must occupy the same two words as main");
+    if (!w || words < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 22)) return 0;
+    // Only direct set 0 buffer bindings can be verified at draw time.
+    typedef struct { uint8_t set0, slot, block, block_ptr; } resource;
+    resource *ids = calloc(w[3], sizeof *ids);
+    if (!ids) return 0;
+    uint32_t mask = 0;
+    uint32_t *entry = NULL;
+    for (size_t i = 5; i < words;) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || n > words - i) goto skip;
+        if (op == 15) { // OpEntryPoint Vertex "main"
+            if (entry || n < 5 || w[i+1] != 0 || memcmp(&w[i+3], "main\0\0\0", 8)) goto skip;
+            entry = &w[i+3];
+        } else if (op == 71 && n == 4 && w[i+1] < w[3]) { // OpDecorate
+            if (w[i+2] == 34) ids[w[i+1]].set0 = w[i+3] == 0;
+            if (w[i+2] == 33 && w[i+3] < 32) ids[w[i+1]].slot = w[i+3] + 1;
+        } else if (op == 30 && n >= 2 && w[i+1] < w[3]) { // OpTypeStruct
+            ids[w[i+1]].block = 1;
+        } else if (op == 32 && n == 4 && w[i+2] == 12 && w[i+1] < w[3] && w[i+3] < w[3]) {
+            ids[w[i+1]].block_ptr = ids[w[i+3]].block; // OpTypePointer StorageBuffer
+        } else if (op == 59 && n >= 4 && w[i+3] == 12) { // OpVariable StorageBuffer
+            if (w[i+1] >= w[3] || w[i+2] >= w[3] || !ids[w[i+1]].block_ptr) goto skip;
+            resource r = ids[w[i+2]];
+            if (!r.set0 || !r.slot) goto skip;
+            mask |= 1u << (r.slot - 1);
+        }
+        i += n;
+    }
+    if (mask && entry) {
+        memcpy(entry, NVMTL_VERTEX_SSBO16, sizeof NVMTL_VERTEX_SSBO16);
+        free(ids);
+        return mask;
+    }
+skip:
+    free(ids);
+    return 0;
+}
+static NSData *nvmtl_address_shader(const void *data, size_t len, NSData **wide, uint32_t *guard) {
     uint32_t info[4];
     NSData *d = nvmtl_address_shader_g(data, len, 0, info);
     if (d && (info[0] || info[2])) {
@@ -5697,6 +5744,17 @@ static NSData *nvmtl_address_shader(const void *data, size_t len) {
         if (!(k & (k - 1))) nvlog("align guard: %llu render module(s) built SAFE - %u access(es) rested on a promised %u-byte alignment (bindings %#x%s)",
                                   k, info[3], info[1], info[0], info[2] ? ", untraceable" : "");
         d = nvmtl_address_shader_g(data, len, 1, NULL);
+        // Only pay for a second pipeline on vertex programs with substantial
+        // constant traffic. Older translators return the same safe module.
+        const uint32_t min_loads = 32;
+        const char *disable = wide ? getenv("NVMTL_NO_WIDE_VERTEX") : NULL;
+        if (d && wide && info[3] >= min_loads && nvmtl_table_ubo() && nvmtl_vk_vendor() == 0x10de &&
+            !(disable && *disable == '1')) {
+            NSData *v = nvmtl_address_shader_g(data, len, 1u | 8u, guard);
+            if (v && guard[0] && guard[1] == 16 && !guard[2] &&
+                guard[3] >= min_loads && ![v isEqualToData:d])
+                *wide = v;
+        }
     }
     return d;
 }
@@ -6246,6 +6304,7 @@ _Static_assert(NVMTL_RPX_MAX == (1u << (NVMTL_NCOL + 2)) - 4u, "NVMTL_RPX_MAX mu
 
 static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
 {
+    if (pipeline->vertex_wide) pvkDestroyPipeline(g_dev, (VkPipeline)pipeline->vertex_wide, NULL);
     if (pipeline->pipe) pvkDestroyPipeline(g_dev, (VkPipeline)pipeline->pipe, NULL);
     if (pipeline->mod) pvkDestroyShaderModule(g_dev, (VkShaderModule)pipeline->mod, NULL);
     if (pipeline->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)pipeline->layout, NULL);
@@ -6345,7 +6404,10 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         rt = &lrt;
     }
     if (samples != 1 && samples != 2 && samples != 4 && samples != 8) { nvlog("pipeline: rasterSampleCount %u is not carried (1, 2, 4, 8)", samples); return -1; }
-    NSData *vdata = nvmtl_address_shader(vs, vn), *fdata = nvmtl_address_shader(fs, fn);
+    uint32_t vertex_guard[4] = {0};
+    NSData *wide = nil;
+    NSData *vdata = nvmtl_address_shader(vs, vn, td || uniform_layout ? NULL : &wide, vertex_guard);
+    NSData *fdata = nvmtl_address_shader(fs, fn, NULL, NULL);
     if (!vdata || !fdata) return -1;
     vs = vdata.bytes; vn = vdata.length; fs = fdata.bytes; fn = fdata.length;
     if (nvmtl_vk_init()) return -1;
@@ -6524,6 +6586,30 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, nstages, stages,
         &vi, &ia, td ? &tss : NULL, &vps, &rs, &ms, hasDepth ? &ds : NULL, &cb, &dsci, out->layout, out->rp, 0, VK_NULL_HANDLE, -1 };
     NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &out->pipe), "vkCreateGraphicsPipelines");
+    if (wide) {
+        VkShaderModule mod = VK_NULL_HANDLE;
+        uint32_t ssbo = 0;
+        if (out->gmask2_ok && (uint32_t)out->gmask2[0][0]) {
+            NSMutableData *variant = [wide mutableCopy];
+            ssbo = nvmtl_vertex_ssbo16(variant.mutableBytes, variant.length / 4);
+            if (ssbo) {
+                stages[0].pName = NVMTL_VERTEX_SSBO16;
+                wide = variant;
+            }
+        }
+        vsm.codeSize = wide.length;
+        vsm.pCode = wide.bytes;
+        if (pvkCreateShaderModule(g_dev, &vsm, NULL, &mod) == VK_SUCCESS) {
+            stages[0].module = mod;
+            void *pipe = NULL;
+            if (nvmtl_opaque_CreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gp, NULL, &pipe) == VK_SUCCESS) {
+                out->vertex_wide = pipe;
+                out->vertex_wide_mask = vertex_guard[0] | ssbo;
+                out->vertex_ssbo_mask = ssbo;
+            }
+            pvkDestroyShaderModule(g_dev, mod, NULL);
+        }
+    }
     if (tcm) pvkDestroyShaderModule(g_dev, tcm, NULL);
     if (tvm) pvkDestroyShaderModule(g_dev, tvm, NULL);
     pvkDestroyShaderModule(g_dev, fmod, NULL);
@@ -8637,11 +8723,30 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
 }
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
 { VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r); }
+static void *nvmtl_vertex_pipeline(const nvk_cmdbuf *c, const nvk_pipeline *p)
+{
+    // GPU-encoded ICBs substitute a table the CPU cannot validate.
+    if (!p->vertex_wide || c->icb_slot || !c->table) return p->pipe;
+    const nvmtl_bindtable *t = c->table;
+    for (uint32_t bits = p->vertex_wide_mask; bits; bits &= bits - 1) {
+        unsigned slot = __builtin_ctz(bits);
+        const nvmtl_slot *s = &t->s[0][slot];
+        // The backend can fetch a padded fourth word for a three-lane
+        // vector. Require complete 16-byte records through the end as well.
+        if (s->kind != NVMTL_SLOT_BUF || !s->h || !s->address || s->off >= s->size ||
+            (((s->address + s->off) | (s->size - s->off)) & 15)) return p->pipe;
+        // SSBO descriptors cover VK_WHOLE_SIZE with a 32-bit byte bound.
+        if ((p->vertex_ssbo_mask & (1u << slot)) &&
+            (s->off % NVMTL_SSBO_ALIGN || s->size - s->off > UINT32_MAX)) return p->pipe;
+    }
+    return p->vertex_wide;
+}
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     p = nvmtl_uniform_cbuf_pick(c, p);
-    if (p->pipe && c->graphics_pipeline == p->pipe) return;
-    pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
-    c->graphics_pipeline = p->pipe;
+    void *pipe = nvmtl_vertex_pipeline(c, p);
+    if (pipe && c->graphics_pipeline == pipe) return;
+    pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)pipe);
+    c->graphics_pipeline = pipe;
     if (p->db_dyn) {
         pvkCmdSetDepthBoundsTestEnable(c->cb, c->db_on ? VK_TRUE : VK_FALSE);
         pvkCmdSetDepthBounds(c->cb, c->db_on ? c->db_lo : 0.0f, c->db_on ? c->db_hi : 1.0f);
@@ -8664,12 +8769,20 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
 {
     if (c->nobind || !p || !p->vin_mask) return 0;
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    for (uint32_t i = 0; i < NVMTL_NVIN; i++) if (p->vin_mask & (1u << i)) {
+    for (uint32_t bits = p->vin_mask; bits; bits &= bits - 1) {
+        const uint32_t i = __builtin_ctz(bits);
+        if (i >= NVMTL_NVIN) return -1;
         nvmtl_slot *sl = t ? &t->s[0][i] : NULL;
         if (!sl || sl->kind != NVMTL_SLOT_BUF || !sl->h) { static int said; if (said++ < 8) nvlog("G16 draw: the pipeline fetches vertex "
             "attributes from buffer index %u and nothing is bound there — NOT drawn", i); return -1; }
         VkBuffer b = (VkBuffer)sl->h; VkDeviceSize off = sl->off;
-        if (!p->vin_dyn) { pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off); continue; }
+        if (!p->vin_dyn) {
+            if (t->vertex_buffers[i] == b && t->vertex_offsets[i] == off) continue;
+            pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off);
+            t->vertex_buffers[i] = b;
+            t->vertex_offsets[i] = off;
+            continue;
+        }
         VkDeviceSize st = p->vin_stride[i];
         if (p->vin_dyn & (1u << i)) {
             if (!vstride || !(vset & (1u << i))) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
@@ -8678,7 +8791,10 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
             if (st > g_lim.maxVertexInputBindingStride) { static int said; if (said++ < 8) nvlog("apps-dyn draw: attributeStride %llu at "
                 "buffer index %u is past maxVertexInputBindingStride %u — NOT drawn", (unsigned long long)st, i, g_lim.maxVertexInputBindingStride); return -1; }
         }
+        // A static pipeline can invalidate dynamic stride state. Always
+        // replay dynamic bindings and invalidate any previous fixed input.
         pvkCmdBindVertexBuffers2(c->cb, i, 1, &b, &off, NULL, &st);
+        t->vertex_buffers[i] = VK_NULL_HANDLE;
     }
     return 0;
 }
@@ -12949,6 +13065,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     free(p->var); p->var = NULL; p->nvar = p->capvar = 0;
     pthread_mutex_unlock(&g_var_lock);
     nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->pipe);
+    nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->vertex_wide);
     pthread_mutex_lock(&g_ag_lock);
     nvk_pipeline *safe = (nvk_pipeline *)p->ag_safe; p->ag_safe = NULL;
     pthread_mutex_unlock(&g_ag_lock);

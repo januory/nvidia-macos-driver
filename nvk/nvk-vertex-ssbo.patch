@@ -1,0 +1,66 @@
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -409,6 +409,9 @@
+
+          /** Is an edge flag input needed? */
+          bool needs_edge_flag:1;
++
++         /* The vertex pipeline guarantees full 16-byte SSBO records. */
++         bool nvmtl_ssbo16:1;
+       } vs;
+
+       struct {
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -29,6 +29,7 @@
+ #include "vk_descriptor_set_layout.h"
+ #include "vk_device.h"
+ #include "vk_graphics_state.h"
++#include "vk_instance.h"
+ #include "vk_log.h"
+ #include "vk_nir.h"
+ #include "vk_nir_lower_descriptor_heaps.h"
+@@ -216,6 +217,17 @@
+                                      mem_ctx);
+    if (nir == NULL)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
++
++   /* NVMTL only selects this entry point after checking every vertex
++    * storage buffer at draw time. The entry point is in the stage cache
++    * key. Never infer the contract from an OpName debug string. */
++   if (stage == MESA_SHADER_VERTEX) {
++      const char *engine = device->physical->instance->app_info.engine_name;
++      const char *app = device->physical->instance->app_info.app_name;
++      nir->info.vs.nvmtl_ssbo16 = app && !strcmp(app, "NVMTLDriver") &&
++                                 engine && !strcmp(engine, "NVMTL") &&
++                                 !strcmp(info->pName, "nvmtl16");
++   }
+
+    vk_set_subgroup_size(
+       nir, properties->subgroupSize, properties->minSubgroupSize,
+--- a/src/compiler/nir/nir_lower_explicit_io.c
++++ b/src/compiler/nir/nir_lower_explicit_io.c
+@@ -1490,6 +1490,23 @@
+     */
+    bool scalarize = vec_stride > scalar_size ||
+                     addr_format_needs_bounds_check(addr_format);
++
++   /* For complete records, an aligned vec4 is either wholly in range
++    * or wholly out of range. Keep load_global_bounded so the backend
++    * checks all 16 bytes. Never widen a partial or strided access. */
++   if (b->shader->info.stage == MESA_SHADER_VERTEX &&
++       b->shader->info.vs.nvmtl_ssbo16 &&
++       addr_format == nir_address_format_64bit_bounded_global &&
++       b->shader->options->has_load_global_bounded &&
++       intrin->intrinsic == nir_intrinsic_load_deref &&
++       nir_deref_mode_is(deref, nir_var_mem_ssbo) &&
++       (nir_intrinsic_access(intrin) & ACCESS_NON_WRITEABLE) &&
++       !(nir_intrinsic_access(intrin) & ACCESS_VOLATILE) &&
++       deref->deref_type == nir_deref_type_array &&
++       nir_deref_instr_array_stride(deref) == 16 &&
++       intrin->num_components == 4 && scalar_size == 4 && vec_stride == 4 &&
++       nir_combined_align(align_mul, align_offset) >= 16)
++      scalarize = false;
+
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_load_deref: {

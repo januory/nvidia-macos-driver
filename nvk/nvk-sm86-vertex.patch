@@ -1,0 +1,119 @@
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -1588,7 +1588,20 @@
+                /* TODO: It might make sense to check all uses to find some with
+                 *       equal access size instead of this trivial check.
+                 */
+-               if (list_is_singular(&size->ssa->uses)) {
++               /* nvmtl16 checks the base and remaining size of every
++                * vertex SSBO at bind time. For an aligned 16-byte read
++                * offset < size therefore covers the entire record. Keep
++                * the predicate, including for size zero. UBO descriptor
++                * loads use load_global_constant_bounded and have no such
++                * guarantee. */
++               if (nak->sm == 86 && nir->info.stage == MESA_SHADER_VERTEX &&
++                   nir->info.vs.nvmtl_ssbo16 &&
++                   intr->intrinsic == nir_intrinsic_load_global_bounded &&
++                   (nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) &&
++                   load_size == 16 && nir_intrinsic_align(intr) >= 16) {
++                  offset_bound = offset->ssa;
++                  size_bound = size->ssa;
++               } else if (list_is_singular(&size->ssa->uses)) {
+                   /* If we only have a single user of the size we simply add
+                    * the load_size - 1 to it and do the bound check with that.
+                    * This won't overflow as we make sure we only have aligned
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -488,8 +488,8 @@
+ }
+
+ macro_rules! pass {
+-    ($s: expr, $pass: ident) => {
+-        $s.$pass();
++    ($s: expr, $pass: ident $(, $arg:expr)*) => {
++        $s.$pass($($arg),*);
+         if DEBUG.print() {
+             eprintln!("NAK IR after {}:\n{}", stringify!($pass), $s);
+         }
+@@ -580,7 +580,11 @@
+         pass!(s, legalize);
+         pass!(s, opt_dce);
+         if prepass {
+-            pass!(s, opt_instr_sched_prepass);
++            // SAFETY: only a vertex shader has the vs union member.
++            let wide_vertex = nak.sm == 86
++                && nir.info.stage() == MESA_SHADER_VERTEX
++                && unsafe { nir.info.__bindgen_anon_1.vs.nvmtl_ssbo16() };
++            pass!(s, opt_instr_sched_prepass, wide_vertex);
+         }
+         {
+             let cap = if nak.sm == 120 { unsafe { nvmtl_raw_budget(nir) } } else { 0 };
+--- a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+@@ -762,10 +762,11 @@
+         &self,
+         max_regs: PerRegFile<i32>,
+         schedule_unit: &ScheduleUnit,
++        target_free: i32,
+     ) -> ScheduleThresholds {
+         match self {
+             ScheduleType::RegLimit(gpr_target) => ScheduleThresholds {
+-                heuristic_threshold: i32::from(*gpr_target) - TARGET_FREE,
++                heuristic_threshold: i32::from(*gpr_target) - target_free,
+                 quit_threshold: i32::from(*gpr_target),
+             },
+             ScheduleType::Spill => ScheduleThresholds {
+@@ -825,6 +826,7 @@
+         &mut self,
+         sm: &ShaderModelInfo,
+         max_regs: PerRegFile<i32>,
++        target_free: i32,
+     ) {
+         let liveness = SimpleLiveness::for_function(self);
+         let mut live_out_sets: Vec<LiveSet> = Vec::new();
+@@ -954,7 +956,7 @@
+             }
+             loop {
+                 let schedule_type = *schedule_types.last().unwrap();
+-                let thresholds = schedule_type.thresholds(max_regs, u);
++                let thresholds = schedule_type.thresholds(max_regs, u, target_free);
+
+                 u.schedule(sm, max_regs, schedule_type, thresholds);
+
+@@ -989,7 +991,8 @@
+             if !u.instrs.is_empty()
+                 && u.last_tried_schedule_type != Some(schedule_type)
+             {
+-                let thresholds = schedule_type.thresholds(max_regs, &u);
++                let thresholds =
++                    schedule_type.thresholds(max_regs, &u, target_free);
+                 u.schedule(sm, max_regs, schedule_type, thresholds);
+             }
+
+@@ -1050,7 +1053,7 @@
+     ///     international conference on Supercomputing (ICS '88). Association
+     ///     for Computing Machinery, New York, NY, USA, 442–452.
+     ///     https://doi.org/10.1145/55364.55407
+-    pub fn opt_instr_sched_prepass(&mut self) {
++    pub fn opt_instr_sched_prepass(&mut self, wide_vertex: bool) {
+         if DEBUG.annotate() {
+             self.remove_annotations();
+         }
+@@ -1069,8 +1072,13 @@
+         }
+         max_regs[RegFile::GPR] -= SW_RESERVED_GPRS;
+
++        // A burst of vec4 reads can exhaust the usual four-register
++        // margin in one instruction. Start scheduling for pressure
++        // earlier on SM86 wide vertex programs. This is a heuristic
++        // switch only. Occupancy limits and spill policy stay unchanged.
++        let target_free = if wide_vertex { 24 } else { TARGET_FREE };
+         for f in &mut self.functions {
+-            f.opt_instr_sched_prepass(self.sm, max_regs);
+-        }
+-    }
+-}
++            f.opt_instr_sched_prepass(self.sm, max_regs, target_free);
++        }
++    }
++}

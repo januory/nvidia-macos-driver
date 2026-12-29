@@ -162,6 +162,12 @@ meson setup "$B" "$S" --cross-file="$X" -Dbuildtype=release -Db_ndebug=true -Dvu
   "-Drust_args=--remap-path-prefix=$S=/src --remap-path-prefix=$HOME=/build" \
   "-Dc_link_args=-Wl,-oso_prefix,$B -Wl,-no_warn_duplicate_libraries" "-Dcpp_link_args=-Wl,-oso_prefix,$B -Wl,-no_warn_duplicate_libraries" > "$OUT/setup.log" 2>&1
 ninja -C "$B" -j"$JOBS" src/nouveau/vulkan/libvulkan_nouveau.dylib > "$OUT/build.log" 2>&1
+# The generated tables live only in this fresh build directory. Resolve absent
+# private entry points using this link, then rebuild the affected tables.
+if [ "$REL" = 3.1 ]; then
+  nm -um "$B/src/nouveau/vulkan/libvulkan_nouveau.dylib" | python3 -I "$HERE/build/resolve_nvk_entrypoints.py" "$B"
+  ninja -C "$B" -j"$JOBS" src/nouveau/vulkan/libvulkan_nouveau.dylib >> "$OUT/build.log" 2>&1
+fi
 # Warnings may only go down: the committed count in nvk/WARNINGS is the ceiling (2.9 brought it to 0).
 WARN=$(grep -c 'warning:' "$OUT/build.log" || true); WMAX=$(cat "$NVK/WARNINGS" 2>/dev/null || echo 0)
 [ "$WARN" -le "$WMAX" ] || { echo "STOP: $WARN compiler/linker warnings, more than the $WMAX in nvk/WARNINGS"; grep 'warning:' "$OUT/build.log" | head -20; exit 4; }

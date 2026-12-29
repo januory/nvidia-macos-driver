@@ -37,9 +37,14 @@ claimed = set(re.findall(r'MTLCounterSamplingPointAt(\w+)Boundary', body))
 for point in ('Stage', 'Draw', 'Dispatch', 'Blit'):
     arm(f'the device claims At{point}Boundary', point in claimed)
 
-# Each claimed point is sampled through an encoder entry point that routes to the one write helper.
-sites = re.findall(r'-\s*\(void\)sampleCountersInBuffer:[^\n]*\{\s*nvmtl_sample_counter\(', obj)
-arm('all three encoders and the command buffer route sampling to one helper', len(sites) >= 4)
+# A compute sample must follow the work deferred by convolution fusion.
+for kind in ('Render', 'Compute', 'Blit', 'AccelerationStructure'):
+    encoder = 'NVMTL' + kind + 'CommandEncoder'
+    impl = re.search(r'@implementation\s+' + encoder + r'\s*\n(.*?)\n@end', obj, re.S)
+    flush = r'if\s*\(_nvcBlock\)\s*nvmtl_block_flush\(self\);\s*' if kind == 'Compute' else ''
+    entry = r'-\s*\(void\)sampleCountersInBuffer:[^{]*\{\s*' + flush + r'nvmtl_sample_counter\('
+    arm(f'{encoder} routes samples to the timestamp helper in order',
+        impl is not None and re.search(entry, impl.group(1)) is not None)
 arm('the sampling helper writes a Vulkan timestamp', 'nvmtl_vk_cmd_ts_write(' in obj)
 arm('the timestamp write is a real vkCmdWriteTimestamp', 'pvkCmdWriteTimestamp(' in vk)
 

@@ -7,8 +7,13 @@ This is an opt-in measurement result, not a proposed change to the shipped defau
 
 ## What the setting does
 
-In `nvk/nvk-macos.patch`, `nvkmd_nvrm_wait_block()` defaults to event waits for
-WindowServer and polling/backoff for other processes. An explicit
+WindowServer defaults to event waits. In the 3.1 build chain,
+`nvk/nvk-pipelined-wait.patch` also lets applications sleep for up to 150 µs
+after 20 µs of polling when waiting for one binary fence on a graphics channel
+that has already submitted later work. This requires at least 300 µs of
+remaining timeout. The last fence, timelines, multi-waits and copy-only
+channels keep polling with backoff. `NVRM_EVENT_WAIT=0` forces polling.
+An explicit
 `NVRM_EVENT_WAIT=1` enables event waits after 20 microseconds, with a bounded
 2-millisecond wait and completion-state rechecks. The code falls back when a
 suitable event is unavailable. The setting does not increase GPU clocks or its

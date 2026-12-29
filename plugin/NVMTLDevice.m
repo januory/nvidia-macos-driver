@@ -1117,7 +1117,11 @@ static id nvmtl_refuse_before_init(id obj)
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n {
     if (nvmtl_vk_init()) { nvlog("newCommandQueue: Vulkan/NVK is down — no queue"); return nil; }
     NVMTLCommandQueue *q = [NVMTLCommandQueue new];
+    // Publish a fully initialized queue. Acquiring a slot never needs a
+    // class lock or the application's monitor on the queue.
     q->_capacityCount = n ? n : 64;
+    q->_capacity = dispatch_semaphore_create(q->_capacityCount);
+    if (!q->_capacity) return nil;
     q->_dev = self;
     if (nvmtl_vk_queue_create(&q->_q)) { nvlog("newCommandQueue: command pool FAILED"); return nil; }
     nvlog("newCommandQueue -> %p (NVK command pool)", (__bridge void *)q); return q; }

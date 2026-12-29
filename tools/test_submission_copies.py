@@ -148,9 +148,11 @@ typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLCommandBuffer : NSObject { @public
     BOOL _executionDone, _committed, _commitMarking, _partsRetiring, _scheduleAfterPublish; NSError *_cbError;
     NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart;
+    unsigned _nComputeEnc, _nEnc; BOOL _hasSurfaceWrites; id _present; NSArray *_presentations;
     dispatch_group_t _aheadSubmission;
 }
 - (BOOL)nvmtlHasPriorQueueWork;
+- (BOOL)nvmtlCanStartCompute;
 - (BOOL)nvmtlSubmitAhead;
 - (BOOL)nvmtlAdvancePart;
 - (void)nvmtlMarkScheduled;
@@ -188,12 +190,15 @@ static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) {
     return submitResult;
 }
 static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return submitResult; }
-// the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
+// The part-advance path finishes a begun submission. Count ahead requests without running another worker.
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands
 static int nvmtl_vk_submit_finish(nvmtl_inflight *f) { (void)f; waits++; if (!submitResult) memset(testGPU,writtenPixel,16); return submitResult; }
 static NSArray *nvmtl_pending_buffers;
-static BOOL nvmtl_gsub_ahead_on(void) { return NO; }
-static void nvmtl_ahead_kick(void) {}
+static unsigned aheadKicks;
+static BOOL priorWork, disableCommitAhead;
+static BOOL nvmtl_commit_ahead_on(void) { return !disableCommitAhead; }
+static BOOL nvmtl_gsub_ahead_on(void) { return nvmtl_pending_buffers != nil; }
+static void nvmtl_ahead_kick(void) { aheadKicks++; }
 static void nvmtl_wake_pump(BOOL requestAhead) { assert(!requestAhead); }
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     finishes++; nvmtl_vk_inflight_free(part->inflight); part->inflight=NULL;
@@ -207,7 +212,7 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 @end
 /*WS*/
 @implementation NVMTLCommandBuffer
-- (BOOL)nvmtlHasPriorQueueWork { priorChecks++; return NO; }
+- (BOOL)nvmtlHasPriorQueueWork { priorChecks++; return priorWork; }
 - (void)nvmtlMarkScheduled { scheduled++; }
 - (void)nvmtlCollectDeviceTiming:(Commands *)commands {}
 - (void)nvmtlFinishExecution:(NSError *)error { _partsRetiring=YES; _cbError=error; _executionDone=YES; nvmtl_ws_mark_ready(self); }
@@ -241,11 +246,50 @@ static NVMTLCommandBuffer *makeCommand(NSSet *resources, TestEvent *event) {
 }
 int main(void) { @autoreleasepool {
     unsigned char cpu[16]={0}, gpu[16]={0}; testGPU=gpu;
+    // Completed submissions can remain pending during fence retirement.
+    // A split tail or another queue's unsent work must still wake the lane.
+    {
+        NVMTLCommandBuffer *a=makeCommand(nil,nil), *b=makeCommand(nil,nil);
+        NSArray *both=@[a,b];
+        assert(!nvmtl_has_ahead_work(@[]) && !nvmtl_has_ahead_work(@[a]));
+        assert(nvmtl_has_ahead_work(both));
+        b->_nextSubmit=1;
+        assert(nvmtl_has_ahead_work(both));
+        a->_nextSubmit=1;
+        assert(!nvmtl_has_ahead_work(both));
+        [a->_parts addObject:b->_parts.firstObject];
+        assert(nvmtl_has_ahead_work(@[a]) && nvmtl_has_ahead_work(both));
+        a->_nextSubmit=2;
+        assert(!nvmtl_has_ahead_work(@[a]) && !nvmtl_has_ahead_work(both));
+    }
     NVMTLBuffer *b=[NVMTLBuffer new]; b->_hostPtr=cpu; b->_hostLen=16; b->_b=(Buffer){gpu,16};
     NVMTLTexture *t=[NVMTLTexture new]; t->_backBuf=b; t->_usage=MTLTextureUsageShaderWrite;
     NVMTLTexture *v=[NVMTLTexture new]; v->_parent=t; v->_usage=t->_usage;
     NSSet *resources=[NSSet setWithObjects:t,v,nil];
     TestEvent *event=[TestEvent new]; event->cpu=cpu;
+    // Only the first independent compute buffer may issue on the committer.
+    {
+        NVMTLCommandBuffer *head=makeCommand(nil,nil);
+        NVMTLSubmissionPart *part=head->_parts.firstObject;
+        head->_nEnc=head->_nComputeEnc=1;
+        assert(![head nvmtlCanStartCompute]); // ahead disabled
+        nvmtl_pending_buffers=@[];
+        assert([head nvmtlCanStartCompute]);
+        disableCommitAhead=YES; assert(![head nvmtlCanStartCompute]); disableCommitAhead=NO;
+        priorWork=YES; assert(![head nvmtlCanStartCompute]); priorWork=NO;
+        head->_nEnc++; assert(![head nvmtlCanStartCompute]); head->_nEnc--;
+        head->_hasSurfaceWrites=YES; assert(![head nvmtlCanStartCompute]); head->_hasSurfaceWrites=NO;
+        part->waitEvent=event; assert(![head nvmtlCanStartCompute]); part->waitEvent=nil;
+        part->signalEvent=event; assert(![head nvmtlCanStartCompute]); part->signalEvent=nil;
+        part->signals=@[event]; assert(![head nvmtlCanStartCompute]); part->signals=nil;
+        NVMTLCommandBuffer *host=makeCommand(resources,nil);
+        host->_nEnc=host->_nComputeEnc=1;
+        assert(![host nvmtlCanStartCompute]);
+        [head->_parts addObject:host->_parts.firstObject];
+        assert(![head nvmtlCanStartCompute]); [head->_parts removeLastObject];
+        nvmtl_pending_buffers=@[host]; assert(![head nvmtlCanStartCompute]);
+        nvmtl_pending_buffers=nil;
+    }
     memset(cpu,31,16); expectedPixel=31; writtenPixel=47; event->expected=47;
     NVMTLCommandBuffer *cb=makeCommand(resources,event);
     assert([cb nvmtlAdvancePart]);
@@ -317,6 +361,7 @@ int main(void) { @autoreleasepool {
         if (!lockBlocked) {
             assert(p->submittingAhead && !p->inflight && foldPromises==promisesBefore);
             assert(dispatch_group_wait(submitting->_aheadSubmission, DISPATCH_TIME_NOW));
+            assert(![submitting nvmtlSubmitAhead] && begins==before+1);
             assert(![submitting nvmtlAdvancePart] && begins==before+1 && !completion->signals);
         }
         dispatch_semaphore_signal(resumeSubmit);
@@ -442,6 +487,20 @@ int main(void) { @autoreleasepool {
     assert([cb nvmtlAdvancePart] && !cb->_executionDone && [events isEqual:@[@"o1:0"]]);
     assert([cb nvmtlAdvancePart] && cb->_executionDone && [events isEqual:(@[@"o1:0",@"o1:0"])] && !dirtyCalls);
     CFRelease(shared); CFRelease(other);
+    // Publishing the current part should only kick the ahead worker if
+    // there is a successor to submit before the fence wait.
+    submitResult=0; allocationFails=NO; expectedPixel=writtenPixel=gpu[0];
+    for (unsigned unsent=0; unsent<=1; unsent++) {
+        NVMTLCommandBuffer *current=makeCommand(nil,nil), *next=makeCommand(nil,nil);
+        if (!unsent) assert([next nvmtlSubmitAhead]);
+        nvmtl_pending_buffers=@[current,next];
+        aheadKicks=0;
+        assert([current nvmtlAdvancePart] && current->_executionDone && !current->_cbError);
+        assert(aheadKicks==unsent);
+        assert([next nvmtlAdvancePart] && next->_executionDone && !next->_cbError);
+        assert(aheadKicks==unsent && !atomic_load(&gsub_inflight));
+        nvmtl_pending_buffers=nil;
+    }
     printf("PASS (kernel half %s): production submission ordering, failed-submit isolation, event publication, host-pointer "
            "hold / ahead finish, WindowServer marks: %s\n", half?"present":"absent",
            half?"held until every write in flight landed (same buffer, overlapping buffers, failed writer), released "

@@ -129,6 +129,7 @@ extern id gNVMTLMainDevice;
   // set is what keeps them alive; without this nobody did, and an app that handed its only reference
   // to the queue had every resource in the set freed under work the queue had not finished.
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount; NSMutableArray *_resSets;
+  os_unfair_lock _callbackLock;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
@@ -144,7 +145,7 @@ extern id gNVMTLMainDevice;
   NSMutableSet *_surfDirty;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
-  unsigned _nEncSealed;
+  unsigned _nEncSealed, _nComputeEnc;
   CFTimeInterval _gpuStart, _gpuEnd;
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
@@ -153,9 +154,9 @@ extern id gNVMTLMainDevice;
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
   id _reservation;
-  NSCondition *_completionCondition;
+  os_unfair_lock _completionLock;
   dispatch_group_t _callbackGroup, _scheduledGroup, _aheadSubmission;
-  BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
+  BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish, _hasSurfaceWrites;
   NSMutableArray *_signals;
   NSMutableArray *_waits;
 }

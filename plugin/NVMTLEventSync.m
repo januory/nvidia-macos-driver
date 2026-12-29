@@ -349,6 +349,7 @@ static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
 static BOOL nvmtl_pumping;
 static void nvmtl_pump_buffers(void);
 static void nvmtl_wake_pump(BOOL requestAhead);
+static BOOL nvmtl_commit_ahead_on(void);
 static BOOL nvmtl_async_commit_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_ASYNC_COMMIT"); on = !(e && e[0] == '0');
@@ -361,6 +362,12 @@ static int nvmtl_skip_empty_on(void) {
     if (on < 0) { const char *e = getenv("NVMTL_SKIP_EMPTY"); on = !(e && e[0] == '0');
         nvlog("commit: empty submission parts %s (NVMTL_SKIP_EMPTY=%s)", on ? "are NOT submitted" : "are submitted as before b78", e ? e : "unset"); }
     return on;
+}
+
+// Called under the command-buffer class lock, after any surface marks are in place.
+static void nvmtl_add_pending(NVMTLCommandBuffer *cb) {
+    if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
+    [nvmtl_pending_buffers addObject:cb];
 }
 
 @implementation NVMTLCommandBuffer (EventSubmission)
@@ -392,6 +399,9 @@ static int nvmtl_skip_empty_on(void) {
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+    // An earlier part may be the only surface writer. Keep this bit through
+    // retirement even after the worker has released that part.
+    if (part->surfaces.count) _hasSurfaceWrites = YES;
     if (_hostPublications.count) {
         objc_setAssociatedObject(part, nvmtl_host_pubs_key, [_hostPublications copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [_hostPublications removeAllObjects];
@@ -482,41 +492,53 @@ static int nvmtl_skip_empty_on(void) {
     }
     [self nvmtlSealPartWithSignal:event value:value restart:YES];
 }
+// Called under _completionLock, only before the corresponding phase is
+// published. The initial entry keeps the group nonempty until all callbacks
+// for this phase are registered, even if a scheduled callback finishes early.
+static dispatch_group_t nvmtl_pending_group(dispatch_group_t __strong *slot) {
+    if (!*slot) {
+        *slot = dispatch_group_create();
+        dispatch_group_enter(*slot);
+    }
+    return *slot;
+}
 - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
     if (!handlers.count) return;
-    dispatch_queue_t order;
-    dispatch_queue_t target;
-    // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
-    @synchronized ([NVMTLCommandQueue class]) {
-        if (!_queue->_callbackOrderQueue)
-            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
-        order = _queue->_callbackOrderQueue;
-        target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    }
-    for (NSUInteger i = 0; i < handlers.count; ++i) {
-        dispatch_group_enter(_callbackGroup);
-        if (scheduled) dispatch_group_enter(_scheduledGroup);
-    }
-    dispatch_async(order, ^{
-        dispatch_sync(target, ^{
-            for (MTLCommandBufferHandler handler in handlers) {
-                handler(self);
-                if (scheduled) dispatch_group_leave(self->_scheduledGroup);
-                dispatch_group_leave(self->_callbackGroup);
-            }
-        });
-    });
+    // Apps may hold the queue's object monitor while waiting. Serialize
+    // callbacks per queue and run the default batch directly on its target.
+    os_unfair_lock_lock(&_queue->_callbackLock);
+    if (!_queue->_callbackOrderQueue)
+        _queue->_callbackOrderQueue = dispatch_queue_create_with_target(
+            "com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    dispatch_queue_t order = _queue->_callbackOrderQueue;
+    dispatch_queue_t target = _queue->_completionQueue;
+    os_unfair_lock_unlock(&_queue->_callbackLock);
+    // One entry per serial batch. Completion waits also cover any scheduled
+    // handlers still running when the GPU finishes.
+    dispatch_group_t all = nvmtl_pending_group(&_callbackGroup);
+    dispatch_group_t schedule = scheduled ? nvmtl_pending_group(&_scheduledGroup) : nil;
+    dispatch_group_enter(all);
+    if (schedule) dispatch_group_enter(schedule);
+    dispatch_block_t invoke = ^{
+        for (MTLCommandBufferHandler handler in handlers) handler(self);
+        if (schedule) dispatch_group_leave(schedule);
+        dispatch_group_leave(all);
+    };
+    // Keep the same serial ordering across changes of the custom target.
+    if (target) dispatch_async(order, ^{ dispatch_sync(target, invoke); });
+    else dispatch_async(order, invoke);
 }
 - (void)nvmtlMarkScheduled {
     if (_scheduleAfterPublish) return;
-    [_completionCondition lock];
+    os_unfair_lock_lock(&_completionLock);
     if (!_wasScheduled) {
         _wasScheduled = YES; _cbstatus = MTLCommandBufferStatusScheduled;
-        NSArray *handlers = [_scheduledHandlers copy]; [_scheduledHandlers removeAllObjects];
+        NSArray *handlers = _scheduledHandlers; _scheduledHandlers = nil;
         [self nvmtlDispatchHandlers:handlers scheduled:YES];
-        [_completionCondition broadcast];
+        if (_scheduledGroup) dispatch_group_leave(_scheduledGroup);
     }
-    [_completionCondition unlock];
+    os_unfair_lock_unlock(&_completionLock);
 }
 - (void)nvmtlCollectDeviceTiming:(nvk_cmdbuf *)commands {
     if (!commands->timing.valid) { _gpuTimingInvalid = YES; return; }
@@ -570,21 +592,27 @@ static int nvmtl_skip_empty_on(void) {
     double deviceStart = 0, deviceEnd = 0;
     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
-    nvmtl_surface_finish_writes(self);
-    nvmtl_busy_mark_done(self);
-    [_completionCondition lock];
+    if (_hasSurfaceWrites) {
+        nvmtl_surface_finish_writes(self);
+        nvmtl_busy_mark_done(self);
+    }
+    os_unfair_lock_lock(&_completionLock);
     _gpuStart = deviceStart; _gpuEnd = deviceEnd;
     _legacyKernelEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
     _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
     _executionDone = YES;
-    [_completionCondition unlock];
+    // An encoding error can terminate a buffer before any part was scheduled.
+    if (!_wasScheduled && _scheduledGroup) dispatch_group_leave(_scheduledGroup);
+    os_unfair_lock_unlock(&_completionLock);
     @synchronized ([NVMTLCommandBuffer class]) { [_parts removeAllObjects]; }
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
     // and holding these until the command buffer itself died filled VRAM until allocations were refused.
     [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; memset(_g79BRing, 0, sizeof _g79BRing);
-    [(NVMTLResSet *)_resources removeAllObjects]; [_stTwins removeAllObjects]; [_hostPublications removeAllObjects];
+    // The final seal normally left two empty sets. Avoid replacing them again.
+    if (_resources.count) [(NVMTLResSet *)_resources removeAllObjects];
+    [_stTwins removeAllObjects]; [_hostPublications removeAllObjects];
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
@@ -599,11 +627,12 @@ static int nvmtl_skip_empty_on(void) {
             (unsigned long long)(_gpuStart * 1e9), (unsigned long long)(_gpuEnd * 1e9),
             (unsigned long long)(_gpuTimingSeen ? _gpuTiming.host_after_ns : 0), (unsigned long long)nvmtl_cbt_now(),
             _cbtND, _cbtK[0] ? _cbtK : "-");
-    [_completionCondition lock];
-    NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
+    os_unfair_lock_lock(&_completionLock);
+    NSArray *handlers = _handlers; _handlers = nil;
     [self nvmtlDispatchHandlers:handlers scheduled:NO];
     _completionReady = YES;
-    [_completionCondition broadcast]; [_completionCondition unlock];
+    if (_callbackGroup) dispatch_group_leave(_callbackGroup);
+    os_unfair_lock_unlock(&_completionLock);
 }
 static unsigned nvmtl_gsub_cap(void) {
     static int cap = -1;
@@ -730,7 +759,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
                 for (NSUInteger i = _nextSubmit; i < _parts.count; i++) {
                     NVMTLSubmissionPart *pending = _parts[i];
                     if (![pending isKindOfClass:[NVMTLSubmissionPart class]]) continue;
-                    if (pending->claimed) return NO;
+                    if (pending->claimed || pending->submittingAhead) return NO;
                     nvmtl_prepare_submission_copies(pending);
                     if (pending->hasHostCopies) return NO;
                 }
@@ -739,7 +768,8 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
             while (_nextSubmit < _parts.count) {
                 if (atomic_load(&gsub_inflight) >= nvmtl_gsub_cap()) return NO;
                 NVMTLSubmissionPart *candidate = _parts[_nextSubmit];
-                if (![candidate isKindOfClass:[NVMTLSubmissionPart class]] || candidate->claimed || candidate->submissionError)
+                if (![candidate isKindOfClass:[NVMTLSubmissionPart class]] || candidate->claimed ||
+                    candidate->submittingAhead || candidate->submissionError)
                     return NO;
                 if (candidate->waitEvent) {
                     if (!nvmtl_evfold_on() || nvmtl_evfold_promised(candidate->waitEvent) < candidate->value) return NO;
@@ -816,6 +846,18 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         else nvmtl_gsub_census();
     }
 }
+// Called under the command-buffer class lock. A fence still being retired
+// keeps its buffer pending even after every part has been submitted. Check
+// the newest commit first, but keep looking past fully issued queues.
+static BOOL nvmtl_has_ahead_work(NSArray<NVMTLCommandBuffer *> *pending) {
+    NSUInteger n = pending.count;
+    if (n == 1 && pending.firstObject->_parts.count <= 1) return NO;
+    while (n) {
+        NVMTLCommandBuffer *cb = pending[--n];
+        if (cb->_nextSubmit < cb->_parts.count) return YES;
+    }
+    return NO;
+}
 static void nvmtl_ahead_kick(void);
 static void nvmtl_gsub_ahead_pass1(void);
 static void nvmtl_gsub_ahead_pass(void) {
@@ -828,7 +870,7 @@ static void nvmtl_gsub_ahead_pass(void) {
 static void nvmtl_gsub_ahead_pass1(void) {
     NSArray<NVMTLCommandBuffer *> *pending;
     @synchronized ([NVMTLCommandBuffer class]) {
-        if (!nvmtl_pending_buffers.count) return;
+        if (!nvmtl_has_ahead_work(nvmtl_pending_buffers)) return;
         pending = [nvmtl_pending_buffers copy];
     }
     NSMutableSet *queues = [NSMutableSet new];
@@ -898,7 +940,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
                     @synchronized ([NVMTLCommandBuffer class]) {
                         if (_nextSubmit <= _nextPart) _nextSubmit = _nextPart + 1;
                         nvmtl_evfold_promise_part(part);
-                        more = _nextSubmit < _parts.count || nvmtl_pending_buffers.count > 1;
+                        more = _nextSubmit < _parts.count || nvmtl_has_ahead_work(nvmtl_pending_buffers);
                     }
                     if (more && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
                     result = nvmtl_vk_submit_finish(f);
@@ -962,13 +1004,40 @@ static void nvmtl_gsub_ahead_pass1(void) {
         [self nvmtlFinishExecution:nil]; }
     return YES;
 }
+// Called after sealing, under the class lock. Only start an idle compute
+// queue here. Bursts, host transfers and event chains stay on the workers.
+- (BOOL)nvmtlCanStartCompute {
+    if (!_nComputeEnc || _nComputeEnc != _nEnc || _parts.count != 1 || _cbError ||
+        _hasSurfaceWrites || _present || _presentations.count || nvmtl_pending_buffers.count ||
+        !nvmtl_gsub_ahead_on() || !nvmtl_commit_ahead_on() || [self nvmtlHasPriorQueueWork]) return NO;
+    NVMTLSubmissionPart *part = _parts.firstObject;
+    if (!part->commands.cb || part->waitEvent || part->signalEvent || part->signals.count) return NO;
+    nvmtl_prepare_submission_copies(part);
+    return !part->copyInputs.count && !part->hasHeapPins;
+}
 - (void)nvmtlSubmitWithEvents {
+    BOOL startCompute = NO;
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];
-        _committed = YES; _commitMarking = YES;
-        [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
+        _committed = YES;
+        os_unfair_lock_lock(&_completionLock); _cbstatus = MTLCommandBufferStatusCommitted; os_unfair_lock_unlock(&_completionLock);
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
+        if (!_hasSurfaceWrites) {
+            startCompute = [self nvmtlCanStartCompute];
+            nvmtl_add_pending(self);
+            if (!startCompute) { nvmtl_pump_buffers(); return; }
+        } else {
+            _commitMarking = YES;
+        }
+    }
+    if (startCompute) {
+        // Use the active CPU for the first QueueSubmit. A concurrent wake
+        // may already have claimed the part. The winner publishes the
+        // fence and wakes the worker, which still owns all waits and retirement.
+        nvmtl_vk_clock_refresh();
+        if (![self nvmtlSubmitAhead]) nvmtl_pump_buffers();
+        return;
     }
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
@@ -978,8 +1047,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         _commitMarking = NO;
         nvmtl_surface_register_writes(self);
         nvmtl_busy_mark_commit(self);
-        if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
-        [nvmtl_pending_buffers addObject:self];
+        nvmtl_add_pending(self);
         nvmtl_pump_buffers();
     }
 }
@@ -1042,24 +1110,29 @@ static void nvmtl_wake_pump(BOOL requestAhead) {
         ++nvmtl_pump_generation;
         if (nvmtl_pumping) {
             // the worker may be blocked on an earlier part; without this the commit is scheduled only after that wait
-            if (requestAhead && nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
+            if (requestAhead && nvmtl_has_ahead_work(nvmtl_pending_buffers) &&
+                nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
             return;
         }
         nvmtl_pumping = YES;
         dispatch_async(worker, ^{
             for (;;) { @autoreleasepool {
                 nvmtl_vk_clock_refresh();
-                NSArray *batch; uint64_t generation;
+                NVMTLCommandBuffer *single = nil;
+                NSArray<NVMTLCommandBuffer *> *batch = nil;
+                NSUInteger count; uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
-                    batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
-                    // A single unsplit buffer has no successor to overlap with its fence.
-                    // A concurrent commit still wakes the ahead lane under this lock.
-                    NVMTLCommandBuffer *first = batch.firstObject;
-                    if ((batch.count > 1 || (first && first->_parts.count > 1)) && nvmtl_gsub_ahead_on())
-                        nvmtl_ahead_kick();
+                    // Retain the same snapshot without allocating an array
+                    // when the caller commits one buffer and waits for it.
+                    count = nvmtl_pending_buffers.count;
+                    if (count == 1) single = nvmtl_pending_buffers.firstObject;
+                    else batch = [nvmtl_pending_buffers copy];
+                    generation = nvmtl_pump_generation;
+                    if (nvmtl_has_ahead_work(nvmtl_pending_buffers) && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
                 }
                 BOOL progress = NO;
-                for (NVMTLCommandBuffer *cb in batch) {
+                for (NSUInteger i = 0; i < count; ++i) {
+                    NVMTLCommandBuffer *cb = single ?: batch[i];
                     BOOL eligible;
                     @synchronized ([NVMTLCommandBuffer class]) {
                         NSMutableArray *reservations = cb->_queue->_reservations;
@@ -1095,13 +1168,16 @@ static uint64_t nvmtl_event_read(NSCondition *condition, uint64_t *storage) {
 }
 static void nvmtl_event_signal(id event, NSCondition *condition, uint64_t *storage,
                               NSMutableArray *notifications, uint64_t value) {
-    NSMutableArray *ready = [NSMutableArray new];
     [condition lock];
-    if (value > *storage) *storage = value;
-    value = *storage;
-    for (NSArray *notification in notifications)
-        if ([notification[1] unsignedLongLongValue] <= value) [ready addObject:notification];
-    [notifications removeObjectsInArray:ready];
+    if (value <= *storage) { [condition unlock]; return; }
+    *storage = value;
+    NSMutableArray *ready = nil;
+    for (NSArray *notification in notifications) {
+        if ([notification[1] unsignedLongLongValue] > value) continue;
+        if (!ready) ready = [NSMutableArray new];
+        [ready addObject:notification];
+    }
+    if (ready) [notifications removeObjectsInArray:ready];
     [condition broadcast]; [condition unlock];
     for (NSArray *notification in ready) {
         MTLSharedEventListener *listener = notification[0];

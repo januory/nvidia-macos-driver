@@ -1,0 +1,112 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -272,5 +272,5 @@
+ void nvkmd_nvrm_wait_backoff(int64_t waited_ns);
+ /* b73: sleep on the first pending GRAPHICS head's completion event (<= 2 ms); falls back to the backoff */
+-void nvkmd_nvrm_wait_block(int64_t waited_ns, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want);
++void nvkmd_nvrm_wait_block(int64_t waited_ns, bool pipelined, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want);
+ int64_t nvrm_xnu_wait_event(int fd, uint32_t seen, uint32_t timeout_us);
+ bool nvkmd_nvrm_defer(struct nvkmd_dev *dev, void (*fn)(void *), void *arg);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -222,16 +222,23 @@
+ }
+ void
+-nvkmd_nvrm_wait_block(int64_t waited_ns, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want)
+-{
+-   static int on = -1;
+-   /*: the event sleep is WindowServer's (b73: polling was 35% of its active CPU). An app waiting on its own work
+-    * polls: GB7 with NVRM_EVENT_WAIT=0 = 92,487 vs 90,840 sleeping (Video +4%, Photo +3.7%, Horizon +2.5%) - a wake that
+-    * arrives late, or a 2 ms timeout, is GPU idle time the app pays. NVRM_EVENT_WAIT=0/1 still forces either. */
+-   if (on < 0) {
++nvkmd_nvrm_wait_block(int64_t waited_ns, bool pipelined, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want)
++{
++   /* A queued successor keeps the GPU busy during a short wakeup. Keep
++    * polling the last fence so that wakeup never holds up the next submit.
++    * WindowServer and explicit overrides retain their existing policies. */
++   enum { POLL_ONLY, EVENT, PIPELINED };
++   static int policy = -1;
++   int mode = __atomic_load_n(&policy, __ATOMIC_RELAXED);
++   if (mode < 0) {
+       const char *e = nvmtl_cfg_getenv("NVRM_EVENT_WAIT");
+-      if (e && e[0]) on = e[0] != '0';
+-      else { const char *pn = getprogname(); on = pn && !strcmp(pn, "WindowServer"); }
+-   }
+-   if (on == 0 || waited_ns < 20000 || n == 0) {
++      const char *pn = getprogname();
++      int initial = e && *e ? (*e == '0' ? POLL_ONLY : EVENT) :
++                    (pn && !strcmp(pn, "WindowServer") ? EVENT : PIPELINED);
++      if (__atomic_compare_exchange_n(&policy, &mode, initial, false,
++                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++         mode = initial;
++   }
++   if (mode == POLL_ONLY || (mode == PIPELINED && !pipelined) ||
++       waited_ns < 20000 || n == 0) {
+       nvkmd_nvrm_wait_backoff(waited_ns);
+       return;
+@@ -246,12 +253,16 @@
+    const int64_t seen = nvrm_xnu_wait_event(fd, 0, 0);   /* the count BEFORE the re-check */
+    if (seen < 0) {
+-      if (on) fprintf(stderr, "nvrm: event wait OFF (the kext has no selector 6) - polling\n");
+-      on = 0;
++      if (__atomic_exchange_n(&policy, POLL_ONLY, __ATOMIC_RELAXED) != POLL_ONLY)
++         fprintf(stderr, "nvrm: event wait OFF (the kext has no selector 6) - polling\n");
+       nvkmd_nvrm_wait_backoff(waited_ns);
+       return;
+    }
+-   { static int said; if (!said++ && nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: event wait ON - waits sleep on graphics completion events (fd %d)\n", fd); }
+-   if (!nvrm_evwait_pending(n, slot, gen, want, &fd) || fd < 0)
++   static int said;
++   if (!__atomic_load_n(&said, __ATOMIC_RELAXED) &&
++       !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) && nvkmd_nvrm_diag_on())
++      fprintf(stderr, "nvrm: event wait ON - waits sleep on graphics completion events (fd %d)\n", fd);
++   int current_fd;
++   if (!nvrm_evwait_pending(n, slot, gen, want, &current_fd) || current_fd != fd)
+       return;
+-   (void)nvrm_xnu_wait_event(fd, (uint32_t)seen, 2000);
++   (void)nvrm_xnu_wait_event(fd, (uint32_t)seen, mode == PIPELINED ? 150 : 2000);
+ }
+@@ -501,5 +512,5 @@
+          return nvkmd_nvrm_slot_stalled(slot, gen, seq, (long)((t - tp) / 1000000), log_obj);
+       }
+-      nvkmd_nvrm_wait_block(t - t0, 1, &slot, &gen, &seq);   /* b73 */
++      nvkmd_nvrm_wait_block(t - t0, false, 1, &slot, &gen, &seq);   /* b73 */
+    }
+ }
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_sync.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_sync.c
+@@ -363,4 +363,5 @@
+    nvkmd_nvrm_gsub_count(NVRM_GS_WAITS);
+    for (;;) {
++      bool pipelined = false;
+       uint32_t done = 0, nh = 0, hslot[8], hgen[8];
+       uint64_t hseq[8], sum = 0;
+@@ -372,4 +373,5 @@
+             continue;
+          }
++         pipelined = n == 1 && !pending && nvrm_gsub_is_binary(s);
+          const uint64_t want = nvrm_gsub_is_binary(s) ? 1 : waits[i].wait_value;
+          nvrm_gsub_reap(s);
+@@ -394,6 +396,12 @@
+       for (unsigned h = 0; h < nh; h++) {
+          const struct nvkmd_nvrm_slot *sl = &nvkmd_nvrm_slots[hslot[h]];
+-         if (sl->ctx != NULL && sl->gen == hgen[h])
++         if (sl->ctx != NULL && sl->gen == hgen[h]) {
+             sum += __atomic_load_n(sl->sem, __ATOMIC_ACQUIRE);
++            /* Only a later doorbell on this channel covers our wakeup.
++             * Both the generation and flushed sequence are protected here. */
++            pipelined = pipelined && sl->flushed > hseq[h];
++         } else {
++            pipelined = false;
++         }
+       }
+       pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
+@@ -428,5 +436,7 @@
+          tp = t;
+       }
+-      nvkmd_nvrm_wait_block(t - t0, nh, hslot, hgen, hseq);   /* b73 */
++      /* Leave room for the bounded event wait and the final recheck. */
++      pipelined = pipelined && nh == 1 && abs_timeout_ns - (uint64_t)t >= 300000;
++      nvkmd_nvrm_wait_block(t - t0, pipelined, nh, hslot, hgen, hseq);
+    }
+ }

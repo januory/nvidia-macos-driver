@@ -8375,12 +8375,10 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (unsigned long long)protectionOptions { return 0; }
 - (instancetype)init {
     if ((self = [super init])) {
-        _completionCondition = [NSCondition new];
         // Made here, never lazily: two threads encoding into one command buffer could each find it nil and store
         // their own set, and the set that lost was freed with the resources only it held (and under the other
         // thread's addObject:).
         _resources = [NVMTLResSet new];
-        _callbackGroup = dispatch_group_create(); _scheduledGroup = dispatch_group_create();
     }
     return self;
 }
@@ -8621,7 +8619,7 @@ static void nvmtl_late_present(void) {
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     nvmtl_cb_track_resources(self);
-    NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
+    NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; _nComputeEnc++; return e;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
     NVMTLComputeCommandEncoder *e = (NVMTLComputeCommandEncoder *)[self computeCommandEncoder];
@@ -8655,62 +8653,65 @@ static void nvmtl_late_present(void) {
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)d { return [self accelerationStructureCommandEncoder]; }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)h {
     if (!h) return;
-    [_completionCondition lock];
+    os_unfair_lock_lock(&_completionLock);
     if (!_handlers) _handlers = [NSMutableArray new];
     [_handlers addObject:[h copy]]; _nHandlers++;
-    [_completionCondition unlock];
+    os_unfair_lock_unlock(&_completionLock);
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)h {
     if (!h) return;
-    [_completionCondition lock];
+    os_unfair_lock_lock(&_completionLock);
     if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray new];
     [_scheduledHandlers addObject:[h copy]];
-    [_completionCondition unlock];
+    os_unfair_lock_unlock(&_completionLock);
 }
 - (void)enqueue {
     @synchronized ([NVMTLCommandBuffer class]) {
         _nEnqueue++; [self nvmtlReserveQueue];
-        [_completionCondition lock];
+        os_unfair_lock_lock(&_completionLock);
         if (_cbstatus == MTLCommandBufferStatusNotEnqueued) _cbstatus = MTLCommandBufferStatusEnqueued;
-        [_completionCondition unlock];
+        os_unfair_lock_unlock(&_completionLock);
     }
 }
 - (void)dealloc {
     nvmtl_res2_cb_done(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
-    @synchronized ([NVMTLCommandBuffer class]) {
-        [self nvmtlReleaseReservation];
-        nvmtl_pump_buffers();
+    // Only an abandoned reservation can unblock a later enqueue here.
+    if (_reservation) {
+        @synchronized ([NVMTLCommandBuffer class]) {
+            [self nvmtlReleaseReservation];
+            nvmtl_pump_buffers();
+        }
     }
 }
 - (CFTimeInterval)GPUStartTime {
-    [_completionCondition lock];
+    os_unfair_lock_lock(&_completionLock);
     CFTimeInterval value = _executionDone && !_cbError ? _gpuStart : 0;
-    [_completionCondition unlock]; return value;
+    os_unfair_lock_unlock(&_completionLock); return value;
 }
 - (CFTimeInterval)GPUEndTime {
-    [_completionCondition lock];
+    os_unfair_lock_lock(&_completionLock);
     CFTimeInterval value = _executionDone && !_cbError ? _gpuEnd : 0;
-    [_completionCondition unlock]; return value;
+    os_unfair_lock_unlock(&_completionLock); return value;
 }
 - (CFTimeInterval)kernelStartTime { return _legacyKernelStart; }
 - (CFTimeInterval)kernelEndTime { return _legacyKernelEnd; }
 - (void)waitUntilCompleted {
     const uint64_t cbt0 = nvmtl_cbt_on() ? nvmtl_cbt_now() : 0;
-    _nWait++; [_completionCondition lock];
-    while (!_completionReady) [_completionCondition wait];
-    [_completionCondition unlock];
-    dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
+    os_unfair_lock_lock(&_completionLock); _nWait++;
+    dispatch_group_t group = _completionReady ? _callbackGroup : nvmtl_pending_group(&_callbackGroup);
+    os_unfair_lock_unlock(&_completionLock);
+    if (group) dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     if (cbt0) nvmtl_cbt_line("W %llu %llu %llu\n", (unsigned long long)_cbtSeq, (unsigned long long)cbt0, (unsigned long long)nvmtl_cbt_now());
 }
 - (void)waitUntilScheduled {
-    _nWait++; [_completionCondition lock];
-    while (!_wasScheduled && !_executionDone) [_completionCondition wait];
-    [_completionCondition unlock];
-    dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+    os_unfair_lock_lock(&_completionLock); _nWait++;
+    dispatch_group_t group = (_wasScheduled || _executionDone) ? _scheduledGroup : nvmtl_pending_group(&_scheduledGroup);
+    os_unfair_lock_unlock(&_completionLock);
+    if (group) dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
-- (MTLCommandBufferStatus)status { [_completionCondition lock]; MTLCommandBufferStatus s = _cbstatus; [_completionCondition unlock]; return s; }
+- (MTLCommandBufferStatus)status { os_unfair_lock_lock(&_completionLock); MTLCommandBufferStatus s = _cbstatus; os_unfair_lock_unlock(&_completionLock); return s; }
 - (NSError *)error { return _cbError; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
 - (id<MTLDevice>)device { return _queue ? [_queue device] : nil; }
@@ -8751,22 +8752,12 @@ static void nvmtl_late_present(void) {
 }
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
 - (id<MTLCommandBuffer>)commandBuffer {
-    dispatch_semaphore_t cap = nil;
-    if (nvmtl_async_commit_on()) {
-        @synchronized ([NVMTLCommandQueue class]) { if (!_capacity) _capacity = dispatch_semaphore_create(_capacityCount ? _capacityCount : 64); cap = _capacity; }
-        dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
-    }
+    dispatch_semaphore_t cap = nvmtl_async_commit_on() ? _capacity : nil;
+    if (cap) dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
     if (!cb) { if (cap) dispatch_semaphore_signal(cap); return nil; }
     cb->_queue = self; cb->_capacityHeld = cap != nil;
     if (nvmtl_cbt_on()) { static _Atomic uint64_t seq; cb->_cbtSeq = ++seq; cb->_cbtCreate = nvmtl_cbt_now(); }
-    // The resource set exists from the start. Every encoder used to create it on first use
-    // (`if (!cb->_resources) cb->_resources = [NVMTLResSet new]`), and encoders of one command buffer run on several
-    // threads (parallel render encoders, CoreAnimation's async render queue): two threads both saw nil, the second
-    // store released the set the first was adding to, and the app died in -[NVMTLResSet addObject:] (__rehash on a freed
-    // member) or in its -dealloc - about 14 Macs from 1.15 to 2.0.1 (NotificationCenter, Music, mediaanalysisd, games).
-    // The set itself takes a lock for every operation; only its creation was unguarded. The first-use checks now never fire.
-    cb->_resources = [NVMTLResSet new];
     if (nvmtl_vk_cmd_begin_idle(&_q, &cb->_c)) {
         // WindowServer asserts on this nil ("Failed to get a MTLCommandBuffer"); the cause is the "vk: command buffer
         // refused" line just above, and for a disabled backend the "disabling backend" line before it.
@@ -8781,8 +8772,19 @@ static void nvmtl_late_present(void) {
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { return _dev; }
-- (id)completionQueue { return _completionQueue; }
-- (void)setCompletionQueue:(id)q { _completionQueue = q; }
+- (id)completionQueue {
+    os_unfair_lock_lock(&_callbackLock);
+    id target = _completionQueue;
+    os_unfair_lock_unlock(&_callbackLock);
+    return target;
+}
+- (void)setCompletionQueue:(id)q {
+    os_unfair_lock_lock(&_callbackLock);
+    // A custom queue's finalizer can reenter the driver.
+    __attribute__((objc_precise_lifetime, unused)) id old = _completionQueue;
+    _completionQueue = q;
+    os_unfair_lock_unlock(&_callbackLock);
+}
 - (NSUInteger)maxCommandBufferCount { return nvmtl_async_commit_on() && _capacityCount ? _capacityCount : 64; }
 @end
 

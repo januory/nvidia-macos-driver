@@ -2859,6 +2859,20 @@ static_assert(sizeof(NVOS00_PARAMETERS) == 16 && __builtin_offsetof(NVOS00_PARAM
 static_assert(NV01_ROOT == 0x0 && NV01_ROOT_CLIENT == 0x41, "root classes");
 static const uint32_t kNvMapTokenBit = 0x80000000u;
 static const unsigned kNvMapTokensPerClient = 4096;
+
+// A single BAR range already admitted by nv_pm_bar_map_admit. XNU chooses the
+// physical pager's cache mode from the descriptor. A map-time hint alone left
+// NVENC clearing BAR1 at ~8 MiB/s, long enough to exhaust the capture pool.
+static IOMemoryDescriptor *nv_xnu_bar_descriptor(NvU64 start, NvU64 size, NvU32 caching)
+{
+    if (caching == NV_MEMORY_WRITECOMBINED && nv_pm_is_gpu_fb(start, size)) {
+        const IOOptionBits cacheShift = 28; // XNU kIOMemoryBufferCacheShift
+        return IOMemoryDescriptor::withAddressRange(start, size, kIODirectionInOut |
+            kIOMemoryMapperNone | (kIOWriteCombineCache << cacheShift), TASK_NULL);
+    }
+    return IOMemoryDescriptor::withPhysicalAddress(start, size, kIODirectionInOut);
+}
+
 IOReturn NVRMUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     Gate g(fGate);
@@ -2929,7 +2943,7 @@ IOReturn NVRMUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
             if (!md) return kIOReturnNotPermitted;
         } else if (n == 1) {
             if (!nv_pm_bar_map_admit(c->memArea.pRanges[0].start, c->memArea.pRanges[0].size, fPid)) return kIOReturnNotPermitted;
-            md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)c->memArea.pRanges[0].start, (IOByteCount)c->memArea.pRanges[0].size, kIODirectionInOut);
+            md = nv_xnu_bar_descriptor(c->memArea.pRanges[0].start, c->memArea.pRanges[0].size, caching);
         } else {
             for (NvU64 i = 0; i < n; i++) if (!nv_pm_is_gpu(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size)) {
                 nv_pm_dev_refused(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size); return kIOReturnNotPermitted; }

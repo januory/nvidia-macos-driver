@@ -7360,9 +7360,11 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
 - (NVMTLComputePipelineState *)nvmtlSamplerPipeline {
     if (!_ps) return nil;
     NVMTLComputePipelineState *selected = _ps;
-    if ((_samplers.count || _tgLen.count) && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
+    // Threadgroup sizing still requires translation even for a fetch-only kernel.
+    const BOOL needsVariant = _tgLen.count || (_samplers.count && !_ps->_fetchOnly);
+    if (needsVariant && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
         selected = _e78VarSel; nvmtl_enc78_count(E78C_VARHIT, 1);
-    } else if (_samplers.count || _tgLen.count) {
+    } else if (needsVariant) {
         if (!_e78Key || !nvmtl_enc78_on(NVMTL_E78_H5)) {
             if (_samplers.count == 0 && _tgLen.count == 1 && _tgFastIdx < 0x7FFFu && _tgFastLen < (1ull << 40))
                 _e78Key = @((((uint64_t)(_tgFastIdx + 1u)) << 40) | (uint64_t)_tgFastLen);

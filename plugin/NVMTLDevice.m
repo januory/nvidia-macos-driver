@@ -236,6 +236,7 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+#include "nvmtl_compute_sampler.h"
 #include "nvmtl_depthwise.h"
 #import "NVMTLLibraryLoad.h"
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
@@ -421,6 +422,22 @@ static NSDictionary *nvmtl_encoder_registration_info(NSString *ident, NSString *
         d[@"SupportedSelectionProperties"] = @{ @"EnableLowLatencyRateControl": @[ @YES, @NO ] };
     return d;
 }
+// The GA10x factory lives in a separate binary. Keep its existing ID, rating and
+// selection properties. Only the full, trusted libnvencvt supplies the optional
+// adapter. Older libraries and disabled configurations use the original object.
+struct OpaqueCMBaseObject;
+typedef struct OpaqueCMBaseObject *NVMTLEncoderRef;
+typedef int32_t (*NVMTLEncoderFactory)(uint32_t, CFAllocatorRef, NVMTLEncoderRef *);
+typedef void (*NVMTLEncoderWrap)(CFAllocatorRef, NVMTLEncoderRef *);
+static NVMTLEncoderFactory gGA10xFactory;
+static _Atomic(NVMTLEncoderWrap) gGA10xWrap;
+static int32_t nvmtl_ga10x_create(uint32_t codec, CFAllocatorRef allocator, NVMTLEncoderRef *out)
+{
+    int32_t st = gGA10xFactory(codec, allocator, out);
+    NVMTLEncoderWrap wrap = atomic_load(&gGA10xWrap);
+    if (!st && wrap && out && *out) wrap(allocator, out);
+    return st;
+}
 static void nvmtl_nvenc_register(void)
 {
     static dispatch_once_t once;
@@ -442,6 +459,10 @@ static void nvmtl_nvenc_register(void)
         if (!h) { nvlog("nvenc: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVEncH264_CreateInstance");
         if (!fac) { nvlog("nvenc: %s has no NVEncH264_CreateInstance", path); return; }
+        if (!strcmp(lib, "libnvenc_h264_ga10x.dylib")) {
+            gGA10xFactory = (NVMTLEncoderFactory)fac;
+            fac = (void *)nvmtl_ga10x_create;
+        }
         NSDictionary *info = nvmtl_encoder_registration_info(@"com.nvmtl.videoencoder.avc.nvenc", @"NVIDIA NVENC H.264");
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
         nvlog("nvenc: H.264 encoder %s in %s (VTRegisterVideoEncoderWithInfo -> %d, rating 1000, %s)",
@@ -539,6 +560,8 @@ static void nvmtl_nvencvt_register(bool decodersOnly)
         const char *entry = decodersOnly ? "NVEncVT_RegisterDecoders" : "NVEncVT_Register";
         RegFn r = (RegFn)dlsym(h, entry);
         if (!r) { nvlog("nvencvt: %s has no %s", path, entry); return; }
+        if (!decodersOnly)
+            atomic_store(&gGA10xWrap, (NVMTLEncoderWrap)dlsym(h, "NVEncVT_WrapGA10xH264"));
         int rating = 1100;                           // above our own 1000, so the opt-in one wins where it is asked for
         const char *rv = getenv("NVMTL_NVENCVT_RATING");
         if (rv) { int v = atoi(rv); if (v > 0) rating = v; }
@@ -3051,6 +3074,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     ps->_attrT = nvmtl_air_max_tg(f);
     if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+    if (!g_app_edit_last && !compatPath)
+        ps->_fetchOnly = nvmtl_compute_fetch_only(f->_spirv.bytes, f->_spirv.length);
     if (g_app_edit_last) {
         objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,

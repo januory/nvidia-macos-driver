@@ -191,6 +191,7 @@ extern id gNVMTLMainDevice;
 @end
 @interface NVMTLComputePipelineState : NSObject <MTLComputePipelineState> { @public nvk_pipeline _p; NVMTLFunction *_function; NSMutableDictionary *_samplerVariants;
     BOOL _icb;
+    BOOL _fetchOnly;
     uint8_t _dwMode;
     NSMutableDictionary<NSData *, NSNumber *> *_dwResults;
 } @end

@@ -308,14 +308,18 @@ fn substitute_switch(switch: &mut LlSwitch, substitutions: &Substitutions) {
 }
 
 impl TirBlock {
-    fn substitute_values_impl(&mut self, substitutions: &Substitutions, include_phis: bool) {
+    fn substitute_values_impl(
+        &mut self,
+        substitutions: &Substitutions,
+        tokens: &HashMap<String, String>,
+        include_phis: bool,
+    ) {
         if substitutions.is_empty() {
             return;
         }
-        let tokens = token_map(substitutions);
         for inst in &mut self.insts {
             if include_phis || !inst.is_phi() {
-                substitute_inst(inst, substitutions, &tokens);
+                substitute_inst(inst, substitutions, tokens);
             }
         }
         match &mut self.terminator {
@@ -344,12 +348,24 @@ impl TirBlock {
         }
     }
 
+    // A specialized kernel can have thousands of blocks and folded values.
+    // Render each replacement token once per substitution pass.
+    pub(in crate::native) fn substitute_values_in<'a>(
+        blocks: impl IntoIterator<Item = &'a mut Self>,
+        substitutions: &Substitutions,
+    ) {
+        let tokens = token_map(substitutions);
+        for block in blocks {
+            block.substitute_values_impl(substitutions, &tokens, true);
+        }
+    }
+
     pub(in crate::native) fn substitute_values(&mut self, substitutions: &Substitutions) {
-        self.substitute_values_impl(substitutions, true);
+        Self::substitute_values_in([self], substitutions);
     }
 
     pub(in crate::native) fn substitute_non_phi_values(&mut self, substitutions: &Substitutions) {
-        self.substitute_values_impl(substitutions, false);
+        self.substitute_values_impl(substitutions, &token_map(substitutions), false);
     }
 }
 

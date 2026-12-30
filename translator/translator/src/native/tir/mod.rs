@@ -83,11 +83,10 @@ pub(in crate::native) fn canonicalize_single_predecessor_phis(
             .insts
             .remove(inst_index);
         let substitutions = crate::fxhash::map_from([(result, replacement)]);
-        for block in blocks.iter_mut() {
-            if let Some(typed) = block.typed_mut() {
-                typed.substitute_values(&substitutions);
-            }
-        }
+        TirBlock::substitute_values_in(
+            blocks.iter_mut().filter_map(|block| block.typed_mut()),
+            &substitutions,
+        );
     }
 }
 
@@ -1200,6 +1199,35 @@ mod tests {
             TirOpcode::new("future.op".to_string()).as_str(),
             "future.op"
         );
+    }
+
+    #[test]
+    fn batch_substitution_updates_branch_and_both_return_representations() {
+        let types = HashMap::default();
+        let mut blocks = [
+            lower_block_carrier("%entry", &["br i1 %flag, label %a, label %b"], &types).unwrap(),
+            lower_block_carrier("%a", &["ret i32 %x"], &types).unwrap(),
+            lower_block_carrier("%b", &["ret i32 %xx"], &types).unwrap(),
+        ];
+        let value = |bits, n| TypedValue {
+            ty: LlType::Int(bits),
+            value: LlValue::Int(n),
+        };
+        let replacements = crate::fxhash::map_from([
+            ("%flag".to_owned(), value(1, 1)),
+            ("%x".to_owned(), value(32, 7)),
+            ("%xx".to_owned(), value(32, 42)),
+        ]);
+        TirBlock::substitute_values_in(&mut blocks, &replacements);
+        assert!(matches!(
+            &blocks[0].terminator, TirTerminator::BrCond { cond, .. } if cond == "1"
+        ));
+        for (block, n) in blocks[1..].iter().zip([7, 42]) {
+            assert_eq!(block.terminator, TirTerminator::Ret(Some(n.to_string())));
+            assert!(matches!(
+                &block.ret, RetEmit::Value(TypedValue { value: LlValue::Int(i), .. }) if *i == n
+            ));
+        }
     }
 
     #[test]

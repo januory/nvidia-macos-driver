@@ -352,6 +352,12 @@ check('sEsc never writes more than the caller\'s output descriptor holds',
 check('card info hands the aperture addresses only to root and the window server',
       'if (nvrm_uid_privileged((uint32_t)kauth_getuid())) {\n            ci->reg_address' in nvrm)
 _map = body(nvrm, 'NvU64 n = c->memArea.numRanges;', 'kprintf("NVRM-xnu: map fd %d: device')
+_bar_md = body(nvrm, 'static IOMemoryDescriptor *nv_xnu_bar_descriptor(', '\n}')
+check('write combining is limited to an admitted framebuffer range requested as WC by RM',
+      0 <= _map.find('!nv_pm_bar_map_admit(') < _map.find('md = nv_xnu_bar_descriptor(')
+      and 'if (caching == NV_MEMORY_WRITECOMBINED && nv_pm_is_gpu_fb(start, size))' in _bar_md
+      and 'kIOWriteCombineCache << cacheShift' in _bar_md and 'cacheShift = 28' in _bar_md
+      and 'return IOMemoryDescriptor::withPhysicalAddress(start, size, kIODirectionInOut)' in _bar_md)
 check('an unprivileged device mapping beyond the framebuffer is refused: both device branches ask nv_pm_bar_map_admit and return NotPermitted',
       _map.count('nv_pm_bar_map_admit(') == 2 and _map.count('!nv_pm_bar_map_admit(') == 2
       and all('return kIOReturnNotPermitted' in l for l in _map.split('\n') if '!nv_pm_bar_map_admit(' in l)

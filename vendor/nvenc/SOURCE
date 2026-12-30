@@ -4,6 +4,11 @@ Imported: src/ and vt/ and LICENSE. Left out: the upstream tools, trace interpos
 documentation (about 100 MB), none of which the library needs.
 
 Changes made here, in this order of importance:
+  vt/nvencvt_ga10x.h   NVEncVT_WrapGA10xH264 adapts the built-in GA10x encoder's input dimensions and real-time
+                 keyframe timing. The plugin keeps the built-in registration and uses this optional entry point
+                 only when it loads the full codec library. Odd-sized NV12 input is extended by one column or row
+                 in a private pool to avoid a second conversion. See tools/test_nvencvt_ga10x.m and tools/test_nvencvt_nv12.c.
+
   vt/nvencvt.c   NVEncVT_RegisterDecoders(): registers only the decoders, for the decode service (appended before
                  load_conf).
                  EnableLowLatencyRateControl: declared as a selection property of the H.264 and HEVC encoders, accepted by

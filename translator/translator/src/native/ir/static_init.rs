@@ -1,6 +1,6 @@
 use super::*;
 use crate::native::cfg::BodyBlock;
-use crate::native::tir::{RetEmit, TirTerminator};
+use crate::native::tir::{RetEmit, TirBlock, TirTerminator};
 
 fn resolved_value(value: &TypedValue, substitutions: &HashMap<String, TypedValue>) -> TypedValue {
     let mut value = value.clone();
@@ -314,8 +314,11 @@ impl LlModule {
                         .as_ref()
                         .is_none_or(|result| !substitutions.contains_key(result))
                 });
-                typed.substitute_values(&substitutions);
             }
+            TirBlock::substitute_values_in(
+                function.blocks.iter_mut().filter_map(BodyBlock::typed_mut),
+                &substitutions,
+            );
             prune_constant_cfg_edges(&mut function.blocks);
         }
     }

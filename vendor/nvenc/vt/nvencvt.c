@@ -60,6 +60,8 @@ typedef struct {
 #pragma pack(pop)
 typedef struct { CMBaseVTable base; const EncoderClass *encoderClass; } EncoderVTable;
 
+#include "nvencvt_ga10x.h"
+
 #define ENCODER_ID "org.nvenc.videoencoder.avc"
 #define ENCODER_ID_HEVC "org.nvenc.videoencoder.hevc"
 #define ENCODER_ID_AV1 "org.nvenc.videoencoder.av1"
